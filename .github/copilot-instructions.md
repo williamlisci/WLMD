@@ -31,9 +31,9 @@ Hiện tại chỉ có Rust CLI ở thư mục gốc:
 
 Các lệnh sau chỉ khả dụng sau khi khung Tauri/frontend được thêm theo tài liệu kiến trúc:
 
-- Dev Tauri: `npm run tauri dev`
-- Build Tauri: `npm run tauri build`
-- Test frontend: `npm test`
+- Dev Tauri: `pnpm run tauri dev`
+- Build Tauri: `pnpm run tauri build`
+- Test frontend: `pnpm test`
 - Test Rust trong Tauri: `cargo test --manifest-path src-tauri/Cargo.toml`
 
 Khi test Rust trong module con, dùng bộ lọc phía sau `cargo test --manifest-path src-tauri/Cargo.toml -- <test_name>` nếu lệnh đã tách test binary.

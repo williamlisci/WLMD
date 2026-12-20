@@ -1,0 +1,9 @@
+C:\CodeLab\wlmd\target\debug\build\wlmd/3a46737ffcfb253c\out\wlmd-3a46737ffcfb253c.d: src\main.rs Cargo.toml
+
+C:\CodeLab\wlmd\target\debug\build\wlmd/3a46737ffcfb253c\out\libwlmd-3a46737ffcfb253c.rmeta: src\main.rs Cargo.toml
+
+src\main.rs:
+Cargo.toml:
+
+# env-dep:CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__
+# env-dep:CLIPPY_CONF_DIR

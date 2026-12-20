@@ -4,3 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ammonia = "4.2.6"
+pulldown-cmark = "0.13.6"

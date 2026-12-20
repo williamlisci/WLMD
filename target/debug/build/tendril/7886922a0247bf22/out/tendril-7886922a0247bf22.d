@@ -1,0 +1,12 @@
+C:\CodeLab\wlmd\target\debug\build\tendril/7886922a0247bf22\out\tendril-7886922a0247bf22.d: C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\lib.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\fmt.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\stream.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\buf32.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\tendril.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\utf8_decode.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\util.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\futf.rs
+
+C:\CodeLab\wlmd\target\debug\build\tendril/7886922a0247bf22\out\libtendril-7886922a0247bf22.rmeta: C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\lib.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\fmt.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\stream.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\buf32.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\tendril.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\utf8_decode.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\util.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\futf.rs
+
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\lib.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\fmt.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\stream.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\buf32.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\tendril.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\utf8_decode.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\util.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tendril-0.5.1\src\futf.rs:

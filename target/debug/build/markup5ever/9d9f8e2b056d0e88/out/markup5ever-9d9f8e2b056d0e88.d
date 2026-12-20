@@ -1,0 +1,10 @@
+C:\CodeLab\wlmd\target\debug\build\markup5ever/9d9f8e2b056d0e88\out\markup5ever-9d9f8e2b056d0e88.d: C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\lib.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\interface\mod.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\interface\tree_builder.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\serialize.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\util\buffer_queue.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\util\smallcharset.rs
+
+C:\CodeLab\wlmd\target\debug\build\markup5ever/9d9f8e2b056d0e88\out\libmarkup5ever-9d9f8e2b056d0e88.rmeta: C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\lib.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\interface\mod.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\interface\tree_builder.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\serialize.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\util\buffer_queue.rs C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\util\smallcharset.rs
+
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\lib.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\interface\mod.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\interface\tree_builder.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\serialize.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\util\buffer_queue.rs:
+C:\Users\willi\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markup5ever-0.40.0\util\smallcharset.rs:
