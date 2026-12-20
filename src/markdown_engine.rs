@@ -164,6 +164,7 @@ fn extract_math(source: &str) -> (String, Vec<MathPlaceholder>) {
     let mut placeholders = Vec::new();
     let mut copied_until = 0;
     let mut index = 0;
+    let mut current_line = 1;
     let mut token_prefix = "WLMDMATHPLACEHOLDER".to_owned();
     while source.contains(&token_prefix) {
         token_prefix.push('_');
@@ -171,6 +172,9 @@ fn extract_math(source: &str) -> (String, Vec<MathPlaceholder>) {
 
     while index < bytes.len() {
         if bytes[index] != b'$' || code[index] || is_escaped(bytes, index) {
+            if bytes[index] == b'\n' {
+                current_line += 1;
+            }
             index += 1;
             continue;
         }
@@ -187,6 +191,10 @@ fn extract_math(source: &str) -> (String, Vec<MathPlaceholder>) {
         let source_end = end + delimiter_len;
         let formula = &source[index + delimiter_len..end];
         if formula.is_empty() || (!display && formula.contains('\n')) {
+            current_line += source[index..source_end]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
             index = source_end;
             continue;
         }
@@ -199,17 +207,8 @@ fn extract_math(source: &str) -> (String, Vec<MathPlaceholder>) {
             .filter(|b| *b == b'\n')
             .count();
         output.extend(std::iter::repeat_n('\n', preserved_newlines));
-        let start_line = source[..index]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            + 1;
-        let end_line = source[..source_end]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            .max(start_line - 1)
-            + 1;
+        let start_line = current_line;
+        let end_line = start_line + preserved_newlines;
         placeholders.push(MathPlaceholder {
             token,
             source: formula.to_owned(),
@@ -221,6 +220,7 @@ fn extract_math(source: &str) -> (String, Vec<MathPlaceholder>) {
             start_line,
             end_line,
         });
+        current_line += preserved_newlines;
         copied_until = source_end;
         index = source_end;
     }
@@ -568,86 +568,179 @@ fn sanitize_html(html: &str) -> String {
 }
 
 fn restore_math(html: &mut String, placeholders: &[MathPlaceholder]) {
-    for placeholder in placeholders {
+    let Some(first_token) = placeholders.first().map(|placeholder| &placeholder.token) else {
+        return;
+    };
+    let prefix_end = first_token
+        .trim_end_matches(|character: char| character.is_ascii_digit())
+        .len();
+    let prefix = &first_token[..prefix_end];
+    let occurrences = math_occurrences(html, prefix, placeholders.len());
+    let paragraph_replacements = standalone_display_paragraphs(html, &occurrences, placeholders);
+    let mut output = String::with_capacity(html.len());
+    let mut cursor = 0;
+    let mut occurrence_index = 0;
+    let mut replacement_index = 0;
+
+    while occurrence_index < occurrences.len() || replacement_index < paragraph_replacements.len() {
+        while occurrence_index < occurrences.len() && occurrences[occurrence_index].start < cursor {
+            occurrence_index += 1;
+        }
+
+        let occurrence = occurrences.get(occurrence_index);
+        let replacement = paragraph_replacements.get(replacement_index);
+        if let Some(replacement) = replacement
+            && occurrence.is_none_or(|occurrence| replacement.start <= occurrence.start)
+        {
+            output.push_str(&html[cursor..replacement.start]);
+            output.push_str(&replacement.html);
+            cursor = replacement.end;
+            replacement_index += 1;
+            continue;
+        }
+
+        let Some(occurrence) = occurrence else {
+            break;
+        };
+        let Some(placeholder) = placeholders.get(occurrence.placeholder_index) else {
+            occurrence_index += 1;
+            continue;
+        };
+        output.push_str(&html[cursor..occurrence.start]);
         let escaped = escape_html(&placeholder.source);
-        match placeholder.kind {
-            MathKind::Inline => {
-                let rendered = format!("<span class=\"math math-inline\">{escaped}</span>");
-                replace_math_token(html, &placeholder.token, &rendered, &escaped);
-            }
-            MathKind::Display => {
-                let start_tag = format!(
-                    "<div class=\"math math-display\" data-source-line=\"{}\" data-source-end=\"{}\">",
-                    placeholder.start_line, placeholder.end_line
-                );
-                let display = format!("{start_tag}{escaped}</div>\n");
-                if let Some((start, end)) = paragraph_token_range(html, &placeholder.token) {
-                    html.replace_range(start..end, &display);
-                } else {
-                    let rendered = format!("<span class=\"math math-display\">{escaped}</span>");
-                    replace_math_token(html, &placeholder.token, &rendered, &escaped);
+        if occurrence.inside_tag {
+            output.push_str(&escaped);
+        } else {
+            match placeholder.kind {
+                MathKind::Inline => {
+                    output.push_str("<span class=\"math math-inline\">");
+                    output.push_str(&escaped);
+                    output.push_str("</span>");
+                }
+                MathKind::Display => {
+                    output.push_str("<span class=\"math math-display\">");
+                    output.push_str(&escaped);
+                    output.push_str("</span>");
                 }
             }
         }
-    }
-}
-
-fn replace_math_token(html: &mut String, token: &str, rendered: &str, text_only: &str) {
-    let mut output = String::with_capacity(html.len());
-    let mut cursor = 0;
-    while let Some(relative_start) = html[cursor..].find(token) {
-        let start = cursor + relative_start;
-        output.push_str(&html[cursor..start]);
-        output.push_str(if is_inside_html_tag(html, start) {
-            text_only
-        } else {
-            rendered
-        });
-        cursor = start + token.len();
+        cursor = occurrence.end;
+        occurrence_index += 1;
     }
     output.push_str(&html[cursor..]);
     *html = output;
 }
 
-fn is_inside_html_tag(html: &str, offset: usize) -> bool {
+struct MathOccurrence {
+    start: usize,
+    end: usize,
+    placeholder_index: usize,
+    inside_tag: bool,
+}
+
+fn math_occurrences(html: &str, prefix: &str, placeholder_count: usize) -> Vec<MathOccurrence> {
+    let bytes = html.as_bytes();
+    let prefix = prefix.as_bytes();
+    let mut occurrences = Vec::new();
+    let mut cursor = 0;
     let mut inside_tag = false;
     let mut quote = None;
-    for byte in html.as_bytes().iter().take(offset) {
+
+    while cursor < bytes.len() {
+        if bytes[cursor..].starts_with(prefix) {
+            let digits_start = cursor + prefix.len();
+            let mut end = digits_start;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_digit()) {
+                end += 1;
+            }
+            let index = std::str::from_utf8(&bytes[digits_start..end])
+                .ok()
+                .and_then(|digits| digits.parse::<usize>().ok());
+            if let Some(index) = index.filter(|index| *index < placeholder_count) {
+                occurrences.push(MathOccurrence {
+                    start: cursor,
+                    end,
+                    placeholder_index: index,
+                    inside_tag,
+                });
+                cursor = end;
+                continue;
+            }
+        }
+
         if inside_tag {
             if let Some(delimiter) = quote {
-                if *byte == delimiter {
+                if bytes[cursor] == delimiter {
                     quote = None;
                 }
             } else {
-                match *byte {
-                    b'\'' | b'"' => quote = Some(*byte),
+                match bytes[cursor] {
+                    b'\'' | b'"' => quote = Some(bytes[cursor]),
                     b'>' => inside_tag = false,
                     _ => {}
                 }
             }
-        } else if *byte == b'<' {
+        } else if bytes[cursor] == b'<' {
             inside_tag = true;
         }
+        cursor += 1;
     }
-    inside_tag
+    occurrences
 }
 
-fn paragraph_token_range(html: &str, token: &str) -> Option<(usize, usize)> {
-    let token_start = html.find(token)?;
-    let paragraph_start = html[..token_start].rfind("<p")?;
-    let content_start = html[paragraph_start..].find('>')? + paragraph_start + 1;
-    let close_start = html[token_start..].find("</p>")? + token_start;
-    let trailing_newline = usize::from(html.as_bytes().get(close_start + 4) == Some(&b'\n'));
-    if content_start <= token_start
-        && html[content_start..token_start].trim().is_empty()
-        && html[token_start + token.len()..close_start]
-            .trim()
-            .is_empty()
-    {
-        Some((paragraph_start, close_start + 4 + trailing_newline))
-    } else {
-        None
+struct MathReplacement {
+    start: usize,
+    end: usize,
+    html: String,
+}
+
+fn standalone_display_paragraphs(
+    html: &str,
+    occurrences: &[MathOccurrence],
+    placeholders: &[MathPlaceholder],
+) -> Vec<MathReplacement> {
+    let mut replacements = Vec::new();
+    let mut search_from = 0;
+    let mut occurrence_index = 0;
+
+    while let Some(relative_start) = html[search_from..].find("<p") {
+        let paragraph_start = search_from + relative_start;
+        let Some(opening_end) = html[paragraph_start..].find('>') else {
+            break;
+        };
+        let content_start = paragraph_start + opening_end + 1;
+        let Some(closing_offset) = html[content_start..].find("</p>") else {
+            break;
+        };
+        let closing_start = content_start + closing_offset;
+        let paragraph_end =
+            closing_start + 4 + usize::from(html.as_bytes().get(closing_start + 4) == Some(&b'\n'));
+
+        while occurrence_index < occurrences.len()
+            && occurrences[occurrence_index].start < content_start
+        {
+            occurrence_index += 1;
+        }
+        if let Some(occurrence) = occurrences.get(occurrence_index)
+            && occurrence.start < closing_start
+            && html[content_start..occurrence.start].trim().is_empty()
+            && html[occurrence.end..closing_start].trim().is_empty()
+            && let Some(placeholder) = placeholders.get(occurrence.placeholder_index)
+            && placeholder.kind == MathKind::Display
+        {
+            let escaped = escape_html(&placeholder.source);
+            replacements.push(MathReplacement {
+                start: paragraph_start,
+                end: paragraph_end,
+                html: format!(
+                    "<div class=\"math math-display\" data-source-line=\"{}\" data-source-end=\"{}\">{escaped}</div>\n",
+                    placeholder.start_line, placeholder.end_line
+                ),
+            });
+        }
+        search_from = paragraph_end;
     }
+    replacements
 }
 
 fn escape_html(source: &str) -> String {
