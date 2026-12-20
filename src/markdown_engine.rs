@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::str;
 
+use ammonia::UrlRelative;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,12 +518,51 @@ fn sanitize_html(html: &str) -> String {
         HashSet::from(["class", "type", "checked", "disabled"]),
     );
 
-    let schemes = HashSet::from(["http", "https", "mailto", "mdasset"]);
+    let schemes = HashSet::from(["http", "https", "mailto", "mdasset", "data"]);
     ammonia::Builder::default()
         .tags(tags)
         .tag_attributes(attributes)
         .generic_attributes(HashSet::new())
         .url_schemes(schemes)
+        .url_relative(UrlRelative::PassThrough)
+        .attribute_filter(|tag, attribute, value| {
+            if !matches!(attribute, "href" | "src") {
+                return Some(Cow::Borrowed(value));
+            }
+
+            let value_trimmed = value.trim_start();
+            if value_trimmed
+                .get(..5)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+            {
+                let is_image_data = tag == "img"
+                    && attribute == "src"
+                    && value_trimmed
+                        .split_once(',')
+                        .and_then(|(metadata, _)| metadata.split(';').next())
+                        .is_some_and(|media_type| {
+                            [
+                                "data:image/png",
+                                "data:image/jpeg",
+                                "data:image/gif",
+                                "data:image/webp",
+                            ]
+                            .iter()
+                            .any(|allowed| media_type.eq_ignore_ascii_case(allowed))
+                        });
+                return is_image_data.then_some(Cow::Borrowed(value));
+            }
+
+            if value_trimmed
+                .get(..7)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mdasset"))
+                && !(tag == "img" && attribute == "src")
+            {
+                return None;
+            }
+
+            Some(Cow::Borrowed(value))
+        })
         .clean(html)
         .to_string()
 }

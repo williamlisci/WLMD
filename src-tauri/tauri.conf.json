@@ -19,7 +19,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' mdasset: data:; style-src 'self' 'unsafe-inline'; script-src 'self';"
     }
   },
   "bundle": {
