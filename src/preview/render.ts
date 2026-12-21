@@ -118,19 +118,26 @@ export async function renderPreview(
   container: HTMLElement,
   sanitizedHtml: string,
   tabId: string,
-): Promise<void> {
-  container.innerHTML = sanitizedHtml;
-  for (const image of container.querySelectorAll<HTMLImageElement>("img[src]")) {
+  isCurrent: () => boolean = () => true,
+): Promise<boolean> {
+  const staging = container.ownerDocument.createElement("div");
+  staging.innerHTML = sanitizedHtml;
+  for (const image of staging.querySelectorAll<HTMLImageElement>("img[src]")) {
     const source = image.getAttribute("src");
     if (source !== null) {
       image.setAttribute("src", toMdassetUrl(tabId, source));
     }
   }
-  renderMath(container);
-  await renderMermaid(container);
+  renderMath(staging);
+  await renderMermaid(staging);
+  if (!isCurrent()) {
+    return false;
+  }
+  container.replaceChildren(...Array.from(staging.childNodes));
   await Promise.all(
     Array.from(container.querySelectorAll<HTMLImageElement>("img[src]")).map(
       waitForImage,
     ),
   );
+  return true;
 }

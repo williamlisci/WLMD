@@ -7,6 +7,7 @@ pub mod file_manager;
 pub fn run() {
     asset_resolver::register_protocol(tauri::Builder::default())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(commands::AppState::default())
         .invoke_handler(tauri::generate_handler![
             commands::open_file,
@@ -14,6 +15,7 @@ pub fn run() {
             commands::save_file,
             commands::reload_file,
             commands::read_external_file,
+            commands::startup_file_paths,
             commands::close_tab
         ])
         .run(tauri::generate_context!())

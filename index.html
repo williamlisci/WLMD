@@ -15,10 +15,30 @@
       <header id="toolbar" class="toolbar" aria-label="Document toolbar">
         <button id="open-file" type="button">Open</button>
         <button id="save-file" type="button">Save</button>
+        <button id="toggle-search" type="button">Search</button>
         <button id="toggle-view" type="button">View: split</button>
         <nav id="tab-strip" class="tab-strip" role="tablist" aria-label="Open documents"></nav>
         <span id="document-status" class="document-status">No file open</span>
       </header>
+      <section id="search-panel" class="search-panel" aria-label="Search and replace" hidden>
+        <div class="search-row">
+          <input id="search-query" type="search" placeholder="Find" aria-label="Find" />
+          <button id="search-prev" type="button" aria-label="Previous match">Previous</button>
+          <button id="search-next" type="button" aria-label="Next match">Next</button>
+          <button id="search-close" type="button" aria-label="Close search">×</button>
+        </div>
+        <div class="search-row">
+          <input id="replace-query" type="text" placeholder="Replace" aria-label="Replace" />
+          <button id="replace-current" type="button">Replace</button>
+          <button id="replace-all" type="button">Replace all</button>
+        </div>
+        <div class="search-options">
+          <label><input id="search-case-sensitive" type="checkbox" /> Match case</label>
+          <label><input id="search-whole-word" type="checkbox" /> Whole word</label>
+          <label><input id="search-regex" type="checkbox" /> Regex</label>
+          <span id="search-status" class="search-status" aria-live="polite"></span>
+        </div>
+      </section>
       <section id="workspace" class="workspace" aria-label="Open document workspace"></section>
     </main>
   </body>

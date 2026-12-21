@@ -20,7 +20,11 @@ fn ammonia_allows_only_image_data_urls() {
     )
     .expect("markdown should render");
 
-    assert!(rendered.html.contains("src=\"data:image/png;base64,AAAA\""));
+    assert!(
+        rendered.html.contains("src=\"data:image/png;base64,AAAA\""),
+        "sanitized HTML: {}",
+        rendered.html
+    );
     assert!(!rendered.html.contains("data:text/html"));
 }
 
@@ -36,5 +40,9 @@ fn ammonia_allows_mdasset_only_for_image_sources() {
             .html
             .contains("src=\"mdasset://tab-1/images/a.png\"")
     );
-    assert!(!rendered.html.contains("href=\"mdasset:"));
+    assert!(
+        !rendered.html.contains("href=\"mdasset:"),
+        "sanitized HTML: {}",
+        rendered.html
+    );
 }

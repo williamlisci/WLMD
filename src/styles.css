@@ -58,6 +58,45 @@ button:hover {
   white-space: nowrap;
 }
 
+.search-panel {
+  display: grid;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #d0d7de;
+  background: #f6f8fa;
+}
+
+.search-panel[hidden] {
+  display: none;
+}
+
+.search-row,
+.search-options {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.search-row input {
+  width: min(420px, 50vw);
+  padding: 6px 8px;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  font: inherit;
+}
+
+.search-options label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #57606a;
+}
+
+.search-status {
+  margin-left: auto;
+  color: #57606a;
+}
+
 .workspace {
   position: relative;
   display: block;
@@ -179,6 +218,25 @@ button:hover {
   padding: 20px;
   border: 1px solid #d0d7de;
   border-radius: 8px;
+}
+
+.app-error-dialog {
+  width: min(520px, 90vw);
+  padding: 20px;
+  border: 1px solid #cf222e;
+  border-radius: 8px;
+  color: #24292f;
+}
+
+.app-error-dialog h2 {
+  margin-top: 0;
+  color: #cf222e;
+  font-size: 18px;
+}
+
+.app-error-dialog p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .conflict-dialog::backdrop {

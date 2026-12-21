@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import { createMarkdownEditor, type MarkdownEditor } from "./editor/editor.ts";
 import { renderPreview } from "./preview/render.ts";
 import {
@@ -16,6 +17,11 @@ import {
   updateDocumentContent,
 } from "./tabs/document-state.ts";
 import { TabManager, type ManagedTab } from "./tabs/tab-manager.ts";
+import {
+  findSearchMatches,
+  type SearchMatch,
+  type SearchOptions,
+} from "./search/search.ts";
 import "./styles.css";
 
 interface OpenDocumentResponse {
@@ -72,6 +78,7 @@ interface DocumentRuntime {
   scrollSync: ScrollSync | null;
   splitView: SplitView;
   applyingExternalReload: boolean;
+  reloadGeneration: number;
 }
 
 function requiredElement<T extends HTMLElement>(selector: string): T {
@@ -89,11 +96,25 @@ const status = requiredElement<HTMLElement>("#document-status");
 const openButton = document.querySelector<HTMLButtonElement>("#open-file");
 const saveButton = document.querySelector<HTMLButtonElement>("#save-file");
 const modeButton = document.querySelector<HTMLButtonElement>("#toggle-view");
+const searchButton = requiredElement<HTMLButtonElement>("#toggle-search");
+const searchPanel = requiredElement<HTMLElement>("#search-panel");
+const searchQuery = requiredElement<HTMLInputElement>("#search-query");
+const replaceQuery = requiredElement<HTMLInputElement>("#replace-query");
+const searchPrevButton = requiredElement<HTMLButtonElement>("#search-prev");
+const searchNextButton = requiredElement<HTMLButtonElement>("#search-next");
+const replaceCurrentButton = requiredElement<HTMLButtonElement>("#replace-current");
+const replaceAllButton = requiredElement<HTMLButtonElement>("#replace-all");
+const searchCloseButton = requiredElement<HTMLButtonElement>("#search-close");
+const searchCaseSensitive = requiredElement<HTMLInputElement>("#search-case-sensitive");
+const searchWholeWord = requiredElement<HTMLInputElement>("#search-whole-word");
+const searchRegex = requiredElement<HTMLInputElement>("#search-regex");
+const searchStatus = requiredElement<HTMLElement>("#search-status");
 
 const tabs = new TabManager();
 const runtimes = new Map<string, DocumentRuntime>();
 let unlistenExternalFileChange: (() => void) | null = null;
 let currentMode: ViewMode = "split";
+let searchMatches: SearchMatch[] = [];
 
 function activeRuntime(): DocumentRuntime | null {
   const tab = tabs.activeTab;
@@ -115,10 +136,159 @@ function updateStatus(): void {
     : "No file open";
 }
 
+function currentSearchOptions(): SearchOptions {
+  return {
+    caseSensitive: searchCaseSensitive.checked,
+    useRegex: searchRegex.checked,
+    wholeWord: searchWholeWord.checked,
+  };
+}
+
+function refreshSearchMatches(): SearchMatch[] {
+  const runtime = activeRuntime();
+  if (!runtime?.editor) {
+    searchMatches = [];
+    searchStatus.textContent = "";
+    return searchMatches;
+  }
+  searchMatches = findSearchMatches(
+    runtime.editor.view.state.doc.toString(),
+    searchQuery.value,
+    currentSearchOptions(),
+  );
+  searchStatus.textContent = searchMatches.length > 0
+    ? `${searchMatches.length} match${searchMatches.length === 1 ? "" : "es"}`
+    : "No matches";
+  return searchMatches;
+}
+
+function selectSearchMatch(match: SearchMatch): void {
+  const runtime = activeRuntime();
+  if (!runtime?.editor) {
+    return;
+  }
+  runtime.editor.view.dispatch({
+    selection: { anchor: match.start, head: match.end },
+    scrollIntoView: true,
+  });
+  const index = searchMatches.findIndex(
+    (candidate) => candidate.start === match.start && candidate.end === match.end,
+  );
+  searchStatus.textContent =
+    index >= 0
+      ? `${index + 1} of ${searchMatches.length}`
+      : `${searchMatches.length} matches`;
+}
+
+function findNext(): void {
+  const runtime = activeRuntime();
+  const matches = refreshSearchMatches();
+  if (!runtime?.editor || matches.length === 0) {
+    return;
+  }
+  const selection = runtime.editor.view.state.selection.main;
+  const start = Math.max(selection.from, selection.to);
+  const match =
+    matches.find((candidate) => candidate.start >= start)
+    ?? matches[0];
+  selectSearchMatch(match);
+}
+
+function findPrevious(): void {
+  const runtime = activeRuntime();
+  const matches = refreshSearchMatches();
+  if (!runtime?.editor || matches.length === 0) {
+    return;
+  }
+  const selection = runtime.editor.view.state.selection.main;
+  const end = Math.min(selection.from, selection.to);
+  let match = matches[0];
+  for (const candidate of matches) {
+    if (candidate.end >= end) {
+      break;
+    }
+    match = candidate;
+  }
+  if (end <= matches[0].start) {
+    match = matches[matches.length - 1];
+  }
+  selectSearchMatch(match);
+}
+
+function openSearchPanel(): void {
+  searchPanel.hidden = false;
+  searchQuery.focus();
+  searchQuery.select();
+  refreshSearchMatches();
+}
+
+function closeSearchPanel(): void {
+  searchPanel.hidden = true;
+  const runtime = activeRuntime();
+  runtime?.editor?.view.focus();
+}
+
+function replaceCurrentMatch(): void {
+  const runtime = activeRuntime();
+  if (!runtime?.editor) {
+    return;
+  }
+  refreshSearchMatches();
+  const selection = runtime.editor.view.state.selection.main;
+  const match = searchMatches.find(
+    (candidate) =>
+      candidate.start === selection.from && candidate.end === selection.to,
+  );
+  if (!match) {
+    findNext();
+    return;
+  }
+  runtime.editor.view.dispatch({
+    changes: { from: match.start, to: match.end, insert: replaceQuery.value },
+  });
+  refreshSearchMatches();
+  findNext();
+}
+
+function replaceAllMatches(): void {
+  const runtime = activeRuntime();
+  if (!runtime?.editor) {
+    return;
+  }
+  const matches = refreshSearchMatches();
+  if (matches.length === 0) {
+    return;
+  }
+  const changes = [...matches]
+    .reverse()
+    .map((match) => ({
+      from: match.start,
+      to: match.end,
+      insert: replaceQuery.value,
+    }));
+  runtime.editor.view.dispatch({ changes });
+  refreshSearchMatches();
+}
+
 function setError(error: unknown): void {
   const message = error instanceof Error ? error.message : JSON.stringify(error);
   status.textContent = `Error: ${message}`;
   console.error(error);
+
+  const dialog = document.createElement("dialog");
+  dialog.className = "app-error-dialog";
+  const title = document.createElement("h2");
+  title.textContent = "WLMD encountered an unexpected problem";
+  const detail = document.createElement("p");
+  detail.textContent = message;
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.textContent = "Close";
+  closeButton.addEventListener("click", () => dialog.close());
+  dialog.append(title, detail, closeButton);
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function setActiveTab(tabId: string): void {
@@ -201,11 +371,22 @@ function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
     scrollSync: null,
     splitView,
     applyingExternalReload: false,
+    reloadGeneration: 0,
   };
   runtimes.set(tab.state.tabId, runtime);
 
-  void renderPreview(previewPane, html, tab.state.tabId).then(() => {
-    runtime.scrollSync?.refresh();
+  const initialDocVersion = tab.state.docVersion;
+  void renderPreview(
+    previewPane,
+    html,
+    tab.state.tabId,
+    () =>
+      runtimes.get(tab.state.tabId) === runtime &&
+      tab.state.docVersion === initialDocVersion,
+  ).then((applied) => {
+    if (applied) {
+      runtime.scrollSync?.refresh();
+    }
   }).catch(setError);
 
   runtime.livePreview = new LivePreview(
@@ -222,13 +403,15 @@ function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
         signal,
       ),
     async (response, isCurrent) => {
-      const staging = document.createElement("div");
-      await renderPreview(staging, response.html, tab.state.tabId);
-      if (!isCurrent()) {
-        return;
+      const applied = await renderPreview(
+        previewPane,
+        response.html,
+        tab.state.tabId,
+        isCurrent,
+      );
+      if (applied) {
+        runtime.scrollSync?.refresh();
       }
-      previewPane.replaceChildren(...Array.from(staging.childNodes));
-      runtime.scrollSync?.refresh();
     },
     { onError: setError },
   );
@@ -277,10 +460,21 @@ function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
 }
 
 async function openFile(): Promise<void> {
-  const path = window.prompt("Enter the full path to a Markdown file:");
-  if (!path?.trim()) {
-    return;
+  try {
+    const path = await open({
+      title: "Open Markdown",
+      multiple: false,
+      filters: [{ name: "Markdown files", extensions: ["md", "markdown"] }],
+    });
+    if (typeof path === "string") {
+      await openPath(path);
+    }
+  } catch (error) {
+    setError(error);
   }
+}
+
+async function openPath(path: string): Promise<void> {
   try {
     const opened = await invoke<OpenDocumentResponse>("open_file", { path });
     const state = createDocumentState(opened);
@@ -325,7 +519,16 @@ async function reloadFromDisk(tabId: string): Promise<void> {
   if (!runtime) {
     return;
   }
+  const requestedDocVersion = runtime.tab.state.docVersion;
+  const reloadGeneration = ++runtime.reloadGeneration;
   const loaded = await invoke<ReloadedDocumentResponse>("reload_file", { tabId });
+  if (
+    runtimes.get(tabId) !== runtime ||
+    runtime.reloadGeneration !== reloadGeneration ||
+    runtime.tab.state.docVersion !== requestedDocVersion
+  ) {
+    return;
+  }
   const state = runtime.tab.state;
   state.content = loaded.content;
   state.hash = loaded.hash;
@@ -334,7 +537,6 @@ async function reloadFromDisk(tabId: string): Promise<void> {
   state.docVersion = loaded.doc_version;
   state.dirty = false;
   state.cachedHtml = loaded.html;
-  state.content = loaded.content;
   const view = runtime.editor?.view;
   if (view) {
     runtime.applyingExternalReload = true;
@@ -350,8 +552,18 @@ async function reloadFromDisk(tabId: string): Promise<void> {
       runtime.applyingExternalReload = false;
     }
   }
-  await renderPreview(runtime.previewPane, loaded.html, tabId);
-  runtime.scrollSync?.refresh();
+  const applied = await renderPreview(
+    runtime.previewPane,
+    loaded.html,
+    tabId,
+    () =>
+      runtimes.get(tabId) === runtime &&
+      runtime.reloadGeneration === reloadGeneration &&
+      state.docVersion === loaded.doc_version,
+  );
+  if (applied) {
+    runtime.scrollSync?.refresh();
+  }
   if (tabs.activeTab?.state.tabId === tabId) {
     updateStatus();
   }
@@ -491,6 +703,54 @@ async function saveFile(tabId = tabs.activeTab?.state.tabId): Promise<void> {
 openButton?.addEventListener("click", () => void openFile());
 saveButton?.addEventListener("click", () => void saveFile());
 modeButton?.addEventListener("click", () => activeRuntime()?.splitView.cycleMode());
+searchButton.addEventListener("click", () => openSearchPanel());
+searchCloseButton.addEventListener("click", () => closeSearchPanel());
+searchNextButton.addEventListener("click", () => findNext());
+searchPrevButton.addEventListener("click", () => findPrevious());
+replaceCurrentButton.addEventListener("click", () => replaceCurrentMatch());
+replaceAllButton.addEventListener("click", () => replaceAllMatches());
+searchQuery.addEventListener("input", () => refreshSearchMatches());
+searchCaseSensitive.addEventListener("change", () => refreshSearchMatches());
+searchWholeWord.addEventListener("change", () => refreshSearchMatches());
+searchRegex.addEventListener("change", () => refreshSearchMatches());
+searchQuery.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    if (event.shiftKey) {
+      findPrevious();
+    } else {
+      findNext();
+    }
+  }
+});
+replaceQuery.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    replaceCurrentMatch();
+  }
+});
+window.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    openSearchPanel();
+  } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "h") {
+    event.preventDefault();
+    openSearchPanel();
+  } else if (event.key === "Escape" && !searchPanel.hidden) {
+    event.preventDefault();
+    closeSearchPanel();
+  }
+});
+void listen<{ paths: string[] }>("tauri://drag-drop", ({ payload }) => {
+  const markdown = payload.paths.find((path) =>
+    /\.(?:md|markdown)$/i.test(path),
+  );
+  if (markdown) {
+    void openPath(markdown);
+  } else if (payload.paths.length > 0) {
+    setError(new Error("Only Markdown (.md or .markdown) files can be opened."));
+  }
+}).catch(setError);
 window.addEventListener("beforeunload", () => {
   for (const tab of [...tabs.tabs]) {
     tabs.close(tab.state.tabId);
@@ -506,3 +766,11 @@ void listen<ExternalFileChange>("external-file-change", ({ payload }) => {
   .catch(setError);
 updateModeLabel(currentMode);
 updateStatus();
+
+void invoke<string[]>("startup_file_paths")
+  .then((paths) => {
+    for (const path of paths) {
+      void openPath(path);
+    }
+  })
+  .catch(setError);

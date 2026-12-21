@@ -5,6 +5,7 @@ import {
   createMermaidContainer,
   renderKatexToString,
   renderMermaidDiagram,
+  renderPreview,
   toMdassetUrl,
 } from "../src/preview/render.ts";
 import mermaid from "mermaid";
@@ -104,4 +105,56 @@ test("Mermaid containers retain source-line anchors after replacing the code blo
   assert.equal(rendered.getAttribute("data-source-line"), "12");
   assert.equal(rendered.getAttribute("data-source-end"), "37");
   assert.equal(rendered.innerHTML, "<svg></svg>");
+});
+
+function createPreviewContainer(initialHtml) {
+  const ownerDocument = {
+    createElement() {
+      return {
+        ownerDocument,
+        childNodes: [],
+        querySelectorAll() {
+          return [];
+        },
+        set innerHTML(value) {
+          this.childNodes = [value];
+        },
+      };
+    },
+  };
+  return {
+    ownerDocument,
+    childNodes: [initialHtml],
+    querySelectorAll() {
+      return [];
+    },
+    replaceChildren(...children) {
+      this.childNodes = children;
+    },
+  };
+}
+
+test("stale asynchronous preview rendering cannot replace current content", async () => {
+  const container = createPreviewContainer("current");
+  let current = true;
+  const rendering = renderPreview(
+    container,
+    "<p>stale</p>",
+    "tab-1",
+    () => current,
+  );
+  current = false;
+
+  assert.equal(await rendering, false);
+  assert.deepEqual(container.childNodes, ["current"]);
+});
+
+test("preview rendering commits only after processing has completed", async () => {
+  const container = createPreviewContainer("old");
+
+  assert.equal(
+    await renderPreview(container, "<p>new</p>", "tab-1"),
+    true,
+  );
+  assert.deepEqual(container.childNodes, ["<p>new</p>"]);
 });

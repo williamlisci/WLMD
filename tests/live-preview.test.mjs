@@ -37,26 +37,13 @@ function deferredRender() {
   };
 }
 
-test("latest render wins when completion order is randomized", async () => {
+test("latest render wins when requests complete out of order", async () => {
   const state = createState();
+  const renderer = deferredRender();
   const applied = [];
-  const requests = [];
   const preview = new LivePreview(
     state,
-    (request) =>
-      new Promise((resolve) => {
-        requests.push(request);
-        const delayMs = Math.floor(Math.random() * 80);
-        setTimeout(
-          () =>
-            resolve({
-              request_id: request.request_id,
-              doc_version: request.doc_version,
-              html: `render ${request.request_id}`,
-            }),
-          delayMs,
-        );
-      }),
+    renderer.render,
     async (response) => applied.push(response.html),
     { debounceMs: 1 },
   );
@@ -65,9 +52,17 @@ test("latest render wins when completion order is randomized", async () => {
     preview.update(`document ${index}`);
     await new Promise((resolve) => setTimeout(resolve, 3));
   }
-  await new Promise((resolve) => setTimeout(resolve, 100));
 
-  assert.equal(requests.length, 8);
+  assert.equal(renderer.pending.length, 8);
+  for (const { request, resolve } of [...renderer.pending].reverse()) {
+    resolve({
+      request_id: request.request_id,
+      doc_version: request.doc_version,
+      html: `render ${request.request_id}`,
+    });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
   assert.deepEqual(applied, ["render 8"]);
   assert.equal(state.lastAppliedRequestId, 8);
   assert.equal(state.docVersion, 8);

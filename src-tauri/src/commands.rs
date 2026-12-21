@@ -144,12 +144,37 @@ struct ExternalFileChange {
     disk_hash: Option<String>,
 }
 
+fn is_markdown_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        })
+}
+
+#[tauri::command]
+pub fn startup_file_paths() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .filter_map(|argument| {
+            let path = PathBuf::from(argument);
+            is_markdown_path(&path).then(|| path.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn open_file(
     path: String,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DocumentResponse, CommandError> {
+    let requested_path = PathBuf::from(&path);
+    if !is_markdown_path(&requested_path) {
+        return Err(CommandError::Io {
+            message: "Only Markdown (.md or .markdown) files can be opened".to_owned(),
+        });
+    }
     let (canonical_path, normalized, (hash, html)) =
         tauri::async_runtime::spawn_blocking(move || {
             let canonical_path = file_manager::canonical_file_path(&PathBuf::from(path))?;
@@ -507,11 +532,19 @@ pub fn close_tab(
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, OpenDocument};
+    use super::{AppState, OpenDocument, is_markdown_path};
     use crate::document_state::WatchEventHandler;
     use crate::file_manager::LineEnding;
     use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
+
+    #[test]
+    fn startup_arguments_only_accept_markdown_extensions() {
+        assert!(is_markdown_path(Path::new("C:\\\\docs\\\\notes.md")));
+        assert!(is_markdown_path(Path::new("C:\\\\docs\\\\notes.MARKDOWN")));
+        assert!(!is_markdown_path(Path::new("C:\\\\docs\\\\image.png")));
+    }
 
     #[test]
     fn close_tab_is_idempotent_and_drops_its_last_watcher() {
