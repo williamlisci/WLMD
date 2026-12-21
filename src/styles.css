@@ -31,6 +31,7 @@ body,
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
   min-height: 48px;
   padding: 8px 12px;
   border-bottom: 1px solid #d0d7de;
@@ -54,21 +55,68 @@ button:hover {
 .document-status {
   margin-left: auto;
   color: #57606a;
+  white-space: nowrap;
 }
 
 .workspace {
-  display: grid;
+  position: relative;
+  display: block;
   flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.tab-strip {
+  display: flex;
+  min-width: 0;
+  align-self: stretch;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.tab-item {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  background: #f6f8fa;
+}
+
+.tab-item button {
+  border: 0;
+  background: transparent;
+}
+
+.tab-select[aria-selected="true"] {
+  color: #0969da;
+  font-weight: 600;
+}
+
+.tab-close {
+  padding-inline: 8px;
+}
+
+.tab-workspace {
+  position: absolute;
+  inset: 0;
+  display: grid;
   min-height: 0;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 }
 
-.workspace[data-view-mode="editor"] {
+.tab-workspace[data-view-mode="editor"] {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.workspace[data-view-mode="preview"] {
+.tab-workspace[data-view-mode="preview"] {
   grid-template-columns: minmax(0, 1fr);
+}
+
+.tab-workspace[hidden] {
+  display: none;
 }
 
 .pane {

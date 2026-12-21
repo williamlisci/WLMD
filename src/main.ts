@@ -8,16 +8,14 @@ import {
   type RenderRequest,
   type RenderResponse,
 } from "./preview/live-preview.ts";
+import { ScrollSync } from "./scrollsync/scroll-sync.ts";
 import { SplitView, type ViewMode } from "./split/split-view.ts";
-import {
-  ScrollSync,
-} from "./scrollsync/scroll-sync.ts";
 import {
   createDocumentState,
   recordDocumentSave,
   updateDocumentContent,
-  type DocumentState,
 } from "./tabs/document-state.ts";
+import { TabManager, type ManagedTab } from "./tabs/tab-manager.ts";
 import "./styles.css";
 
 interface OpenDocumentResponse {
@@ -62,6 +60,20 @@ interface ReloadedDocumentResponse extends DiskVersionResponse {
   html: string;
 }
 
+interface DocumentRuntime {
+  readonly tab: ManagedTab;
+  readonly surface: HTMLElement;
+  readonly editorPane: HTMLElement;
+  readonly previewPane: HTMLElement;
+  readonly selectButton: HTMLButtonElement;
+  readonly closeButton: HTMLButtonElement;
+  editor: MarkdownEditor | null;
+  livePreview: LivePreview | null;
+  scrollSync: ScrollSync | null;
+  splitView: SplitView;
+  applyingExternalReload: boolean;
+}
+
 function requiredElement<T extends HTMLElement>(selector: string): T {
   const element = document.querySelector<T>(selector);
   if (!element) {
@@ -71,29 +83,25 @@ function requiredElement<T extends HTMLElement>(selector: string): T {
 }
 
 requiredElement("#toolbar");
-const root = requiredElement<HTMLElement>("#workspace");
-const editorPane = requiredElement<HTMLElement>("#editor-pane");
-const previewPane = requiredElement<HTMLElement>("#preview-pane");
+const workspace = requiredElement<HTMLElement>("#workspace");
+const tabStrip = requiredElement<HTMLElement>("#tab-strip");
 const status = requiredElement<HTMLElement>("#document-status");
 const openButton = document.querySelector<HTMLButtonElement>("#open-file");
 const saveButton = document.querySelector<HTMLButtonElement>("#save-file");
 const modeButton = document.querySelector<HTMLButtonElement>("#toggle-view");
 
-let documentState: DocumentState | null = null;
-let editor: MarkdownEditor | null = null;
-let livePreview: LivePreview | null = null;
-let scrollSync: ScrollSync | null = null;
-let applyingExternalReload = false;
+const tabs = new TabManager();
+const runtimes = new Map<string, DocumentRuntime>();
 let unlistenExternalFileChange: (() => void) | null = null;
+let currentMode: ViewMode = "split";
 
-const splitView = new SplitView(root, editorPane, previewPane, (mode) => {
-  if (mode !== "preview") {
-    requestAnimationFrame(() => editor?.view.requestMeasure());
-  }
-  updateModeLabel(mode);
-});
+function activeRuntime(): DocumentRuntime | null {
+  const tab = tabs.activeTab;
+  return tab ? runtimes.get(tab.state.tabId) ?? null : null;
+}
 
 function updateModeLabel(mode: ViewMode): void {
+  currentMode = mode;
   if (modeButton) {
     modeButton.textContent = `View: ${mode}`;
     modeButton.setAttribute("aria-label", `View mode: ${mode}`);
@@ -101,102 +109,255 @@ function updateModeLabel(mode: ViewMode): void {
 }
 
 function updateStatus(): void {
-  status.textContent = documentState
-    ? `${documentState.dirty ? "Modified" : "Saved"} · v${documentState.docVersion}`
+  const state = tabs.activeTab?.state;
+  status.textContent = state
+    ? `${state.dirty ? "Modified" : "Saved"} · v${state.docVersion}`
     : "No file open";
 }
 
 function setError(error: unknown): void {
-  const message =
-    error instanceof Error ? error.message : JSON.stringify(error);
+  const message = error instanceof Error ? error.message : JSON.stringify(error);
   status.textContent = `Error: ${message}`;
   console.error(error);
 }
 
-async function applyPreviewResponse(
-  response: RenderResponse,
-  isCurrent: () => boolean,
-): Promise<void> {
-  if (!documentState) {
+function setActiveTab(tabId: string): void {
+  if (!tabs.activate(tabId)) {
     return;
   }
-  const staging = document.createElement("div");
-  await renderPreview(staging, response.html, documentState.tabId);
-  if (!isCurrent()) {
-    return;
+  for (const [id, runtime] of runtimes) {
+    const active = id === tabId;
+    runtime.surface.hidden = !active;
+    runtime.selectButton.setAttribute("aria-selected", String(active));
   }
-  previewPane.replaceChildren(...Array.from(staging.childNodes));
-  scrollSync?.refresh();
+  const runtime = runtimes.get(tabId);
+  if (runtime) {
+    runtime.splitView.setMode(currentMode);
+    updateModeLabel(currentMode);
+    if (currentMode !== "preview") {
+      requestAnimationFrame(() => runtime.editor?.view.requestMeasure());
+    }
+  }
+  updateStatus();
 }
 
-function disposeCurrentDocument(): void {
-  livePreview?.dispose();
-  livePreview = null;
-  scrollSync?.dispose();
-  scrollSync = null;
-  editor?.destroy();
-  editor = null;
-  if (documentState) {
-    void invoke("close_tab", { tabId: documentState.tabId }).catch(setError);
-  }
-  documentState = null;
-  editorPane.replaceChildren();
-  previewPane.replaceChildren();
+function disposeRuntime(runtime: DocumentRuntime): void {
+  runtime.livePreview?.dispose();
+  runtime.livePreview = null;
+  runtime.scrollSync?.dispose();
+  runtime.scrollSync = null;
+  runtime.editor?.destroy();
+  runtime.editor = null;
+  runtime.surface.remove();
+  runtime.selectButton.parentElement?.remove();
+  runtimes.delete(runtime.tab.state.tabId);
+  void invoke("close_tab", { tabId: runtime.tab.state.tabId }).catch(setError);
 }
 
-async function applyDiskVersion(
-  response: ReloadedDocumentResponse,
-): Promise<void> {
-  const current = documentState;
-  if (!current || response.tab_id !== current.tabId) {
+function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
+  const surface = document.createElement("section");
+  surface.className = "tab-workspace";
+  surface.dataset.viewMode = currentMode;
+  surface.hidden = true;
+  const editorPane = document.createElement("section");
+  editorPane.className = "pane editor-pane";
+  editorPane.setAttribute("aria-label", "Markdown editor");
+  const previewPane = document.createElement("section");
+  previewPane.className = "pane preview-pane";
+  previewPane.setAttribute("aria-label", "Markdown preview");
+  surface.append(editorPane, previewPane);
+  workspace.append(surface);
+
+  const tabItem = document.createElement("div");
+  tabItem.className = "tab-item";
+  const selectButton = document.createElement("button");
+  selectButton.className = "tab-select";
+  selectButton.type = "button";
+  const pathParts = tab.path.split(/[\\/]/);
+  selectButton.textContent = pathParts[pathParts.length - 1] || tab.path;
+  selectButton.setAttribute("role", "tab");
+  selectButton.addEventListener("click", () => setActiveTab(tab.state.tabId));
+  const closeButton = document.createElement("button");
+  closeButton.className = "tab-close";
+  closeButton.type = "button";
+  closeButton.textContent = "×";
+  closeButton.setAttribute("aria-label", `Close ${selectButton.textContent}`);
+  closeButton.addEventListener("click", () => {
+    void closeTab(tab.state.tabId);
+  });
+  tabItem.append(selectButton, closeButton);
+  tabStrip.append(tabItem);
+
+  const splitView = new SplitView(surface, editorPane, previewPane, updateModeLabel);
+  const runtime: DocumentRuntime = {
+    tab,
+    surface,
+    editorPane,
+    previewPane,
+    selectButton,
+    closeButton,
+    editor: null,
+    livePreview: null,
+    scrollSync: null,
+    splitView,
+    applyingExternalReload: false,
+  };
+  runtimes.set(tab.state.tabId, runtime);
+
+  void renderPreview(previewPane, html, tab.state.tabId).then(() => {
+    runtime.scrollSync?.refresh();
+  }).catch(setError);
+
+  runtime.livePreview = new LivePreview(
+    tab.state,
+    (request: RenderRequest, signal: AbortSignal) =>
+      invokeWithAbort(
+        () =>
+          invoke<RenderResponse>("render_markdown", {
+            tabId: request.tab_id,
+            requestId: request.request_id,
+            docVersion: request.doc_version,
+            content: request.content,
+          }),
+        signal,
+      ),
+    async (response, isCurrent) => {
+      const staging = document.createElement("div");
+      await renderPreview(staging, response.html, tab.state.tabId);
+      if (!isCurrent()) {
+        return;
+      }
+      previewPane.replaceChildren(...Array.from(staging.childNodes));
+      runtime.scrollSync?.refresh();
+    },
+    { onError: setError },
+  );
+  runtime.editor = createMarkdownEditor(editorPane, tab.state, (content) => {
+    if (!runtime.applyingExternalReload) {
+      updateDocumentContent(tab.state, content);
+      runtime.livePreview?.update(content);
+    }
+    if (tabs.activeTab?.state.tabId === tab.state.tabId) {
+      updateStatus();
+    }
+  });
+  const view = runtime.editor.view;
+  runtime.scrollSync = new ScrollSync(
+    {
+      scrollElement: view.scrollDOM,
+      getSourcePosition: () => {
+        const block = view.lineBlockAtHeight(view.scrollDOM.scrollTop);
+        const line = view.state.doc.lineAt(block.from);
+        const height = block.bottom - block.top;
+        const progress =
+          height > 0
+            ? Math.max(0, Math.min(1, (view.scrollDOM.scrollTop - block.top) / height))
+            : 0;
+        return Math.min(view.state.doc.lines, line.number + progress);
+      },
+      scrollToSourcePosition: (sourcePosition) => {
+        const lineNumber = Math.max(
+          1,
+          Math.min(view.state.doc.lines, Math.floor(sourcePosition)),
+        );
+        const line = view.state.doc.line(lineNumber);
+        const block = view.lineBlockAt(line.from);
+        const progress =
+          lineNumber < view.state.doc.lines
+            ? Math.max(0, Math.min(1, sourcePosition - lineNumber))
+            : 0;
+        view.scrollDOM.scrollTop =
+          block.top + progress * (block.bottom - block.top);
+      },
+    },
+    previewPane,
+    tab.state,
+  );
+  return runtime;
+}
+
+async function openFile(): Promise<void> {
+  const path = window.prompt("Enter the full path to a Markdown file:");
+  if (!path?.trim()) {
     return;
   }
-  current.content = response.content;
-  current.hash = response.hash;
-  current.lineEnding = response.line_ending;
-  current.hasBom = response.has_bom;
-  current.docVersion = response.doc_version;
-  current.dirty = false;
-  current.cachedHtml = response.html;
-
-  applyingExternalReload = true;
   try {
-    const view = editor?.view;
-    if (view) {
+    const opened = await invoke<OpenDocumentResponse>("open_file", { path });
+    const state = createDocumentState(opened);
+    const added = tabs.add(path, state, () => {
+      const runtime = runtimes.get(opened.tab_id);
+      if (runtime) {
+        disposeRuntime(runtime);
+      } else {
+        void invoke("close_tab", { tabId: opened.tab_id }).catch(setError);
+      }
+    });
+    if (!added.created) {
+      setActiveTab(added.tab.state.tabId);
+      return;
+    }
+    createRuntime(added.tab, opened.html);
+    setActiveTab(added.tab.state.tabId);
+  } catch (error) {
+    setError(error);
+  }
+}
+
+async function closeTab(tabId: string): Promise<void> {
+  const tab = tabs.tabs.find((item) => item.state.tabId === tabId);
+  if (!tab) {
+    return;
+  }
+  if (tab.state.dirty && !window.confirm("Discard unsaved changes?")) {
+    return;
+  }
+  tabs.close(tabId);
+  const active = tabs.activeTab;
+  if (active) {
+    setActiveTab(active.state.tabId);
+  } else {
+    updateStatus();
+  }
+}
+
+async function reloadFromDisk(tabId: string): Promise<void> {
+  const runtime = runtimes.get(tabId);
+  if (!runtime) {
+    return;
+  }
+  const loaded = await invoke<ReloadedDocumentResponse>("reload_file", { tabId });
+  const state = runtime.tab.state;
+  state.content = loaded.content;
+  state.hash = loaded.hash;
+  state.lineEnding = loaded.line_ending;
+  state.hasBom = loaded.has_bom;
+  state.docVersion = loaded.doc_version;
+  state.dirty = false;
+  state.cachedHtml = loaded.html;
+  state.content = loaded.content;
+  const view = runtime.editor?.view;
+  if (view) {
+    runtime.applyingExternalReload = true;
+    try {
       view.dispatch({
         changes: {
           from: 0,
           to: view.state.doc.length,
-          insert: response.content,
+          insert: loaded.content,
         },
       });
+    } finally {
+      runtime.applyingExternalReload = false;
     }
-  } finally {
-    applyingExternalReload = false;
   }
-  await renderPreview(previewPane, response.html, response.tab_id);
-  if (documentState !== current) {
-    return;
+  await renderPreview(runtime.previewPane, loaded.html, tabId);
+  runtime.scrollSync?.refresh();
+  if (tabs.activeTab?.state.tabId === tabId) {
+    updateStatus();
   }
-  scrollSync?.refresh();
-  updateStatus();
 }
 
-async function reloadFromDisk(): Promise<void> {
-  const current = documentState;
-  if (!current) {
-    return;
-  }
-  const loaded = await invoke<ReloadedDocumentResponse>("reload_file", {
-    tabId: current.tabId,
-  });
-  await applyDiskVersion(loaded);
-}
-
-function showExternalConflict(
-  change: ExternalFileChange,
-  current: DocumentState,
-): void {
+function showExternalConflict(change: ExternalFileChange, tab: ManagedTab): void {
   const dialog = document.createElement("dialog");
   dialog.className = "conflict-dialog";
   const title = document.createElement("h2");
@@ -214,7 +375,7 @@ function showExternalConflict(
   reloadButton.disabled = !change.exists;
   reloadButton.addEventListener("click", () => {
     dialog.close();
-    void reloadFromDisk().catch(setError);
+    void reloadFromDisk(tab.state.tabId).catch(setError);
   });
 
   const keepButton = document.createElement("button");
@@ -222,13 +383,13 @@ function showExternalConflict(
   keepButton.textContent = "Keep my version";
   keepButton.addEventListener("click", () => {
     if (change.disk_hash) {
-      current.hash = change.disk_hash;
+      tab.state.hash = change.disk_hash;
     }
-    current.dirty = true;
+    tab.state.dirty = true;
     dialog.close();
     if (change.disk_hash) {
-      void saveFile();
-    } else {
+      void saveFile(tab.state.tabId);
+    } else if (tabs.activeTab?.state.tabId === tab.state.tabId) {
       status.textContent = "File was removed; your version remains unsaved.";
     }
   });
@@ -246,7 +407,7 @@ function showExternalConflict(
     const localTitle = document.createElement("h3");
     localTitle.textContent = "Your version";
     const localText = document.createElement("pre");
-    localText.textContent = current.content;
+    localText.textContent = tab.state.content;
     localColumn.append(localTitle, localText);
     const diskColumn = document.createElement("section");
     const diskTitle = document.createElement("h3");
@@ -258,7 +419,7 @@ function showExternalConflict(
     if (change.exists) {
       try {
         const disk = await invoke<DiskVersionResponse>("read_external_file", {
-          tabId: current.tabId,
+          tabId: tab.state.tabId,
         });
         diskText.textContent = disk.content;
       } catch (error) {
@@ -279,124 +440,45 @@ function showExternalConflict(
 }
 
 async function handleExternalFileChange(change: ExternalFileChange): Promise<void> {
-  const current = documentState;
+  const tab = tabs.tabs.find((item) => item.state.tabId === change.tab_id);
   if (
-    !current ||
-    change.tab_id !== current.tabId ||
-    (change.disk_hash !== null && change.disk_hash === current.hash)
+    !tab ||
+    (change.disk_hash !== null && change.disk_hash === tab.state.hash)
   ) {
     return;
   }
-  if (!current.dirty && change.exists) {
-    await reloadFromDisk();
+  if (!tab.state.dirty && change.exists) {
+    await reloadFromDisk(change.tab_id);
     return;
   }
-  showExternalConflict(change, current);
+  showExternalConflict(change, tab);
 }
 
-async function openFile(): Promise<void> {
-  const path = window.prompt("Enter the full path to a Markdown file:");
-  if (!path?.trim()) {
+async function saveFile(tabId = tabs.activeTab?.state.tabId): Promise<void> {
+  if (!tabId) {
     return;
   }
-  if (documentState?.dirty && !window.confirm("Discard unsaved changes?")) {
+  const tab = tabs.tabs.find((item) => item.state.tabId === tabId);
+  if (!tab) {
     return;
   }
-
-  try {
-    const opened = await invoke<OpenDocumentResponse>("open_file", { path });
-    if (opened.tab_id === documentState?.tabId) {
-      return;
-    }
-    disposeCurrentDocument();
-    documentState = createDocumentState(opened);
-    await renderPreview(previewPane, opened.html, opened.tab_id);
-    documentState.cachedHtml = opened.html;
-    livePreview = new LivePreview(
-      documentState,
-      (request: RenderRequest, signal: AbortSignal) =>
-        invokeWithAbort(
-          () =>
-            invoke<RenderResponse>("render_markdown", {
-              tabId: request.tab_id,
-              requestId: request.request_id,
-              docVersion: request.doc_version,
-              content: request.content,
-            }),
-          signal,
-        ),
-      applyPreviewResponse,
-      { onError: setError },
-    );
-    editor = createMarkdownEditor(editorPane, documentState, (content) => {
-      if (!applyingExternalReload && documentState) {
-        updateDocumentContent(documentState, content);
-        livePreview?.update(content);
-      }
-      updateStatus();
-    });
-    const view = editor.view;
-    scrollSync = new ScrollSync(
-      {
-        scrollElement: view.scrollDOM,
-        getSourcePosition: () => {
-          const block = view.lineBlockAtHeight(view.scrollDOM.scrollTop);
-          const line = view.state.doc.lineAt(block.from);
-          const height = block.bottom - block.top;
-          const progress =
-            height > 0
-              ? Math.max(
-                  0,
-                  Math.min(1, (view.scrollDOM.scrollTop - block.top) / height),
-                )
-              : 0;
-          return Math.min(
-            view.state.doc.lines,
-            line.number + progress,
-          );
-        },
-        scrollToSourcePosition: (sourcePosition) => {
-          const lineNumber = Math.max(
-            1,
-            Math.min(view.state.doc.lines, Math.floor(sourcePosition)),
-          );
-          const line = view.state.doc.line(lineNumber);
-          const block = view.lineBlockAt(line.from);
-          const progress =
-            lineNumber < view.state.doc.lines
-              ? Math.max(0, Math.min(1, sourcePosition - lineNumber))
-              : 0;
-          view.scrollDOM.scrollTop =
-            block.top + progress * (block.bottom - block.top);
-        },
-      },
-      previewPane,
-      documentState,
-    );
-    updateStatus();
-  } catch (error) {
-    setError(error);
-  }
-}
-
-async function saveFile(): Promise<void> {
-  if (!documentState) {
-    return;
-  }
-  const savedDocVersion = documentState.docVersion;
+  const state = tab.state;
+  const savedDocVersion = state.docVersion;
   try {
     const saved = await invoke<SaveDocumentResponse>("save_file", {
-      tabId: documentState.tabId,
-      content: documentState.content,
-      expectedHash: documentState.hash,
+      tabId,
+      content: state.content,
+      expectedHash: state.hash,
     });
-    recordDocumentSave(documentState, savedDocVersion, saved);
-    updateStatus();
+    recordDocumentSave(state, savedDocVersion, saved);
+    if (tabs.activeTab?.state.tabId === tabId) {
+      updateStatus();
+    }
   } catch (error) {
     const conflict = error as Partial<CommandConflict>;
     if (conflict.kind === "conflict") {
       await handleExternalFileChange({
-        tab_id: documentState.tabId,
+        tab_id: tabId,
         exists: true,
         disk_hash: conflict.disk_hash ?? null,
       });
@@ -408,8 +490,13 @@ async function saveFile(): Promise<void> {
 
 openButton?.addEventListener("click", () => void openFile());
 saveButton?.addEventListener("click", () => void saveFile());
-modeButton?.addEventListener("click", () => splitView.cycleMode());
-window.addEventListener("beforeunload", disposeCurrentDocument);
+modeButton?.addEventListener("click", () => activeRuntime()?.splitView.cycleMode());
+window.addEventListener("beforeunload", () => {
+  for (const tab of [...tabs.tabs]) {
+    tabs.close(tab.state.tabId);
+  }
+  unlistenExternalFileChange?.();
+});
 void listen<ExternalFileChange>("external-file-change", ({ payload }) => {
   void handleExternalFileChange(payload).catch(setError);
 })
@@ -417,6 +504,5 @@ void listen<ExternalFileChange>("external-file-change", ({ payload }) => {
     unlistenExternalFileChange = unlisten;
   })
   .catch(setError);
-window.addEventListener("beforeunload", () => unlistenExternalFileChange?.());
-updateModeLabel("split");
+updateModeLabel(currentMode);
 updateStatus();

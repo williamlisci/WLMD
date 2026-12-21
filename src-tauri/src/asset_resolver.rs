@@ -232,7 +232,11 @@ fn validate_path(path: &str) -> Result<(), AssetError> {
 fn is_unc(path: &Path) -> bool {
     #[cfg(windows)]
     {
-        path.as_os_str().to_string_lossy().starts_with("\\\\")
+        let value = path.as_os_str().to_string_lossy();
+        let normalized = value.to_ascii_lowercase();
+        normalized.starts_with("\\\\?\\unc\\")
+            || normalized.starts_with("\\\\.\\")
+            || (normalized.starts_with("\\\\") && !normalized.starts_with("\\\\?\\"))
     }
     #[cfg(not(windows))]
     {
@@ -265,5 +269,66 @@ fn content_type(path: &Path) -> &'static str {
         "svg" => "image/svg+xml",
         "webp" => "image/webp",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AssetError, AssetResolver};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn asset_requests_are_isolated_to_the_requesting_tab_root() {
+        let sequence = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("wlmd-tab-assets-{}-{sequence}", std::process::id()));
+        let first_directory = base.join("first");
+        let second_directory = base.join("second");
+        fs::create_dir_all(&first_directory).expect("create first test directory");
+        fs::create_dir_all(&second_directory).expect("create second test directory");
+        fs::write(first_directory.join("shared.png"), b"first").expect("create first asset");
+        fs::write(second_directory.join("private.png"), b"second").expect("create second asset");
+
+        let resolver = AssetResolver::default();
+        resolver
+            .register_tab_root(
+                "first-tab",
+                &first_directory
+                    .canonicalize()
+                    .expect("canonicalize first root"),
+            )
+            .expect("register first root");
+        resolver
+            .register_tab_root(
+                "second-tab",
+                &second_directory
+                    .canonicalize()
+                    .expect("canonicalize second root"),
+            )
+            .expect("register second root");
+
+        assert_eq!(
+            resolver
+                .resolve("first-tab", "shared.png")
+                .expect("resolve first tab asset")
+                .bytes,
+            b"first"
+        );
+        assert_eq!(
+            resolver.resolve("first-tab", "private.png"),
+            Err(AssetError::NotFound)
+        );
+        assert_eq!(
+            resolver
+                .resolve("second-tab", "private.png")
+                .expect("resolve second asset")
+                .bytes,
+            b"second"
+        );
+
+        let _ = fs::remove_dir_all(base);
     }
 }

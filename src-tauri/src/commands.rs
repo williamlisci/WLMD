@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::document_state::{OpenDocument, WatchEventHandler, WatchRegistry};
 use crate::file_manager::{self, SaveError, SelfWriteTracker};
@@ -35,6 +35,25 @@ impl AppState {
                     message: error.to_string(),
                 })?
                 .unregister(tab_id, &document.path);
+            let path_lock = {
+                let mut locks = self.file_locks.lock().map_err(|error| CommandError::Io {
+                    message: error.to_string(),
+                })?;
+                locks.retain(|_, lock| lock.strong_count() > 0);
+                locks.get(&document.path).and_then(Weak::upgrade)
+            };
+            if let Some(path_lock) = path_lock {
+                let _guard = path_lock.lock().map_err(|error| CommandError::Io {
+                    message: error.to_string(),
+                })?;
+                self.write_tracker
+                    .cancel(&document.path)
+                    .map_err(CommandError::from)?;
+            } else {
+                self.write_tracker
+                    .cancel(&document.path)
+                    .map_err(CommandError::from)?;
+            }
         }
         Ok(())
     }
@@ -170,6 +189,15 @@ pub async fn open_file(
     }
 
     let tab_id = format!("tab-{}", NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed));
+    let asset_root = canonical_path.parent().ok_or_else(|| CommandError::Io {
+        message: "opened file has no parent directory".to_owned(),
+    })?;
+    let asset_resolver = app.state::<crate::asset_resolver::AssetResolver>();
+    asset_resolver
+        .register_tab_root(&tab_id, asset_root)
+        .map_err(|error| CommandError::Io {
+            message: format!("unable to register tab asset root: {error:?}"),
+        })?;
     let tracker = Arc::clone(&state.write_tracker);
     let event_app = app.clone();
     let handler: WatchEventHandler = Arc::new(move |changed_tab_id, changed_path| {
@@ -224,12 +252,14 @@ pub async fn open_file(
         Ok(true) => {}
         Ok(false) => {
             documents.remove(&tab_id);
+            let _ = asset_resolver.unregister_tab(&tab_id);
             return Err(CommandError::Io {
                 message: "unable to register the opened file".to_owned(),
             });
         }
         Err(error) => {
             documents.remove(&tab_id);
+            let _ = asset_resolver.unregister_tab(&tab_id);
             return Err(CommandError::from(error));
         }
     }
@@ -461,8 +491,18 @@ pub fn save_file(
 }
 
 #[tauri::command]
-pub fn close_tab(tab_id: String, state: State<'_, AppState>) -> Result<(), CommandError> {
-    state.close_tab(&tab_id)
+pub fn close_tab(
+    tab_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    state.close_tab(&tab_id)?;
+    app.state::<crate::asset_resolver::AssetResolver>()
+        .unregister_tab(&tab_id)
+        .map_err(|error| CommandError::Io {
+            message: format!("unable to unregister tab asset root: {error:?}"),
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -484,33 +524,45 @@ mod tests {
         let state = AppState::default();
         let handler: WatchEventHandler = Arc::new(|_, _| {});
 
-        state.documents.lock().expect("lock documents").insert(
-            "tab".to_owned(),
-            OpenDocument {
-                path: path.clone(),
-                line_ending: LineEnding::Lf,
-                has_bom: false,
-                doc_version: 0,
-            },
-        );
-        state
-            .watch_registry
-            .lock()
-            .expect("lock registry")
-            .register("tab", &path, handler)
-            .expect("register watcher");
-
-        state.close_tab("tab").expect("close tab");
-        state.close_tab("tab").expect("close tab again");
-
-        assert_eq!(
+        for index in 0..5 {
+            let tab_id = format!("tab-{index}");
+            state.documents.lock().expect("lock documents").insert(
+                tab_id.clone(),
+                OpenDocument {
+                    path: path.clone(),
+                    line_ending: LineEnding::Lf,
+                    has_bom: false,
+                    doc_version: 0,
+                },
+            );
             state
                 .watch_registry
                 .lock()
                 .expect("lock registry")
-                .watcher_count(),
-            0
-        );
+                .register(&tab_id, &path, Arc::clone(&handler))
+                .expect("register watcher");
+            state
+                .write_tracker
+                .begin(&path)
+                .expect("mark write in progress");
+
+            state.close_tab(&tab_id).expect("close tab");
+            state.close_tab(&tab_id).expect("close tab again");
+            assert!(
+                !state
+                    .write_tracker
+                    .should_ignore(&path, "unrelated-hash")
+                    .expect("check cleared write flag")
+            );
+            assert_eq!(
+                state
+                    .watch_registry
+                    .lock()
+                    .expect("lock registry")
+                    .watcher_count(),
+                0
+            );
+        }
         let _ = fs::remove_dir_all(directory);
     }
 }
