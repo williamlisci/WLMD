@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { createMarkdownEditor, type MarkdownEditor } from "./editor/editor.ts";
 import { renderPreview } from "./preview/render.ts";
 import {
@@ -14,6 +15,7 @@ import {
 import {
   createDocumentState,
   recordDocumentSave,
+  updateDocumentContent,
   type DocumentState,
 } from "./tabs/document-state.ts";
 import "./styles.css";
@@ -41,6 +43,25 @@ interface CommandConflict {
   disk_has_bom: boolean;
 }
 
+interface ExternalFileChange {
+  tab_id: string;
+  exists: boolean;
+  disk_hash: string | null;
+}
+
+interface DiskVersionResponse {
+  content: string;
+  hash: string;
+  line_ending: "Lf" | "Crlf" | "Cr";
+  has_bom: boolean;
+}
+
+interface ReloadedDocumentResponse extends DiskVersionResponse {
+  tab_id: string;
+  doc_version: number;
+  html: string;
+}
+
 function requiredElement<T extends HTMLElement>(selector: string): T {
   const element = document.querySelector<T>(selector);
   if (!element) {
@@ -62,6 +83,8 @@ let documentState: DocumentState | null = null;
 let editor: MarkdownEditor | null = null;
 let livePreview: LivePreview | null = null;
 let scrollSync: ScrollSync | null = null;
+let applyingExternalReload = false;
+let unlistenExternalFileChange: (() => void) | null = null;
 
 const splitView = new SplitView(root, editorPane, previewPane, (mode) => {
   if (mode !== "preview") {
@@ -121,6 +144,156 @@ function disposeCurrentDocument(): void {
   previewPane.replaceChildren();
 }
 
+async function applyDiskVersion(
+  response: ReloadedDocumentResponse,
+): Promise<void> {
+  const current = documentState;
+  if (!current || response.tab_id !== current.tabId) {
+    return;
+  }
+  current.content = response.content;
+  current.hash = response.hash;
+  current.lineEnding = response.line_ending;
+  current.hasBom = response.has_bom;
+  current.docVersion = response.doc_version;
+  current.dirty = false;
+  current.cachedHtml = response.html;
+
+  applyingExternalReload = true;
+  try {
+    const view = editor?.view;
+    if (view) {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: response.content,
+        },
+      });
+    }
+  } finally {
+    applyingExternalReload = false;
+  }
+  await renderPreview(previewPane, response.html, response.tab_id);
+  if (documentState !== current) {
+    return;
+  }
+  scrollSync?.refresh();
+  updateStatus();
+}
+
+async function reloadFromDisk(): Promise<void> {
+  const current = documentState;
+  if (!current) {
+    return;
+  }
+  const loaded = await invoke<ReloadedDocumentResponse>("reload_file", {
+    tabId: current.tabId,
+  });
+  await applyDiskVersion(loaded);
+}
+
+function showExternalConflict(
+  change: ExternalFileChange,
+  current: DocumentState,
+): void {
+  const dialog = document.createElement("dialog");
+  dialog.className = "conflict-dialog";
+  const title = document.createElement("h2");
+  title.textContent = "File changed on disk";
+  const message = document.createElement("p");
+  message.textContent = change.exists
+    ? "The disk version differs from your editor buffer."
+    : "The file was removed from disk.";
+
+  const choices = document.createElement("div");
+  choices.className = "conflict-actions";
+  const reloadButton = document.createElement("button");
+  reloadButton.type = "button";
+  reloadButton.textContent = "Reload from disk";
+  reloadButton.disabled = !change.exists;
+  reloadButton.addEventListener("click", () => {
+    dialog.close();
+    void reloadFromDisk().catch(setError);
+  });
+
+  const keepButton = document.createElement("button");
+  keepButton.type = "button";
+  keepButton.textContent = "Keep my version";
+  keepButton.addEventListener("click", () => {
+    if (change.disk_hash) {
+      current.hash = change.disk_hash;
+    }
+    current.dirty = true;
+    dialog.close();
+    if (change.disk_hash) {
+      void saveFile();
+    } else {
+      status.textContent = "File was removed; your version remains unsaved.";
+    }
+  });
+
+  const compareButton = document.createElement("button");
+  compareButton.type = "button";
+  compareButton.textContent = "View differences";
+  const comparison = document.createElement("div");
+  comparison.className = "conflict-comparison";
+  comparison.hidden = true;
+  compareButton.addEventListener("click", async () => {
+    comparison.hidden = false;
+    comparison.replaceChildren();
+    const localColumn = document.createElement("section");
+    const localTitle = document.createElement("h3");
+    localTitle.textContent = "Your version";
+    const localText = document.createElement("pre");
+    localText.textContent = current.content;
+    localColumn.append(localTitle, localText);
+    const diskColumn = document.createElement("section");
+    const diskTitle = document.createElement("h3");
+    diskTitle.textContent = "Disk version";
+    const diskText = document.createElement("pre");
+    diskText.textContent = change.exists ? "Loading disk version..." : "(file removed)";
+    diskColumn.append(diskTitle, diskText);
+    comparison.append(localColumn, diskColumn);
+    if (change.exists) {
+      try {
+        const disk = await invoke<DiskVersionResponse>("read_external_file", {
+          tabId: current.tabId,
+        });
+        diskText.textContent = disk.content;
+      } catch (error) {
+        diskText.textContent = `Unable to read disk version: ${String(error)}`;
+      }
+    }
+  });
+
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.textContent = "Close";
+  closeButton.addEventListener("click", () => dialog.close());
+  choices.append(reloadButton, keepButton, compareButton, closeButton);
+  dialog.append(title, message, choices, comparison);
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+async function handleExternalFileChange(change: ExternalFileChange): Promise<void> {
+  const current = documentState;
+  if (
+    !current ||
+    change.tab_id !== current.tabId ||
+    (change.disk_hash !== null && change.disk_hash === current.hash)
+  ) {
+    return;
+  }
+  if (!current.dirty && change.exists) {
+    await reloadFromDisk();
+    return;
+  }
+  showExternalConflict(change, current);
+}
+
 async function openFile(): Promise<void> {
   const path = window.prompt("Enter the full path to a Markdown file:");
   if (!path?.trim()) {
@@ -156,7 +329,10 @@ async function openFile(): Promise<void> {
       { onError: setError },
     );
     editor = createMarkdownEditor(editorPane, documentState, (content) => {
-      livePreview?.update(content);
+      if (!applyingExternalReload && documentState) {
+        updateDocumentContent(documentState, content);
+        livePreview?.update(content);
+      }
       updateStatus();
     });
     const view = editor.view;
@@ -219,7 +395,11 @@ async function saveFile(): Promise<void> {
   } catch (error) {
     const conflict = error as Partial<CommandConflict>;
     if (conflict.kind === "conflict") {
-      status.textContent = `Conflict: file changed on disk (${conflict.disk_hash ?? "unknown hash"}).`;
+      await handleExternalFileChange({
+        tab_id: documentState.tabId,
+        exists: true,
+        disk_hash: conflict.disk_hash ?? null,
+      });
       return;
     }
     setError(error);
@@ -230,5 +410,13 @@ openButton?.addEventListener("click", () => void openFile());
 saveButton?.addEventListener("click", () => void saveFile());
 modeButton?.addEventListener("click", () => splitView.cycleMode());
 window.addEventListener("beforeunload", disposeCurrentDocument);
+void listen<ExternalFileChange>("external-file-change", ({ payload }) => {
+  void handleExternalFileChange(payload).catch(setError);
+})
+  .then((unlisten) => {
+    unlistenExternalFileChange = unlisten;
+  })
+  .catch(setError);
+window.addEventListener("beforeunload", () => unlistenExternalFileChange?.());
 updateModeLabel("split");
 updateStatus();

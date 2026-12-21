@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
 use tauri::State;
 
-use crate::document_state::{OpenDocument, WatchRegistry};
-use crate::file_manager::{self, SaveError};
+use crate::document_state::{OpenDocument, WatchEventHandler, WatchRegistry};
+use crate::file_manager::{self, SaveError, SelfWriteTracker};
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -15,7 +15,29 @@ static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 pub struct AppState {
     documents: Mutex<HashMap<String, OpenDocument>>,
     watch_registry: Mutex<WatchRegistry>,
-    file_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    file_locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+    write_tracker: Arc<SelfWriteTracker>,
+}
+
+impl AppState {
+    fn close_tab(&self, tab_id: &str) -> Result<(), CommandError> {
+        let removed = self
+            .documents
+            .lock()
+            .map_err(|error| CommandError::Io {
+                message: error.to_string(),
+            })?
+            .remove(tab_id);
+        if let Some(document) = removed {
+            self.watch_registry
+                .lock()
+                .map_err(|error| CommandError::Io {
+                    message: error.to_string(),
+                })?
+                .unregister(tab_id, &document.path);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -88,9 +110,25 @@ pub struct SaveResponse {
     has_bom: bool,
 }
 
+#[derive(Serialize)]
+pub struct DiskVersionResponse {
+    content: String,
+    hash: String,
+    line_ending: ApiLineEnding,
+    has_bom: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct ExternalFileChange {
+    tab_id: String,
+    exists: bool,
+    disk_hash: Option<String>,
+}
+
 #[tauri::command]
 pub async fn open_file(
     path: String,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DocumentResponse, CommandError> {
     let (canonical_path, normalized, (hash, html)) =
@@ -132,27 +170,71 @@ pub async fn open_file(
     }
 
     let tab_id = format!("tab-{}", NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed));
-    if !registry.register(&tab_id, &canonical_path) {
-        return Err(CommandError::Io {
-            message: "unable to register the opened file".to_owned(),
+    let tracker = Arc::clone(&state.write_tracker);
+    let event_app = app.clone();
+    let handler: WatchEventHandler = Arc::new(move |changed_tab_id, changed_path| {
+        let event_app = event_app.clone();
+        let tracker = Arc::clone(&tracker);
+        std::thread::spawn(move || {
+            let event = match std::fs::read(&changed_path) {
+                Ok(bytes) => {
+                    let disk_hash = file_manager::hash_bytes(&bytes);
+                    match tracker.should_ignore(&changed_path, &disk_hash) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!("unable to check self-write event: {error}");
+                        }
+                    }
+                    ExternalFileChange {
+                        tab_id: changed_tab_id,
+                        exists: true,
+                        disk_hash: Some(disk_hash),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => ExternalFileChange {
+                    tab_id: changed_tab_id,
+                    exists: false,
+                    disk_hash: None,
+                },
+                Err(error) => {
+                    eprintln!("unable to read changed file: {error}");
+                    return;
+                }
+            };
+            if let Err(error) = tauri::Emitter::emit(&event_app, "external-file-change", event) {
+                eprintln!("unable to notify frontend about external file change: {error}");
+            }
         });
+    });
+    let mut documents = state.documents.lock().map_err(|error| CommandError::Io {
+        message: error.to_string(),
+    })?;
+    documents.insert(
+        tab_id.clone(),
+        OpenDocument {
+            path: canonical_path.clone(),
+            line_ending: normalized.line_ending,
+            has_bom: normalized.has_bom,
+            doc_version: 0,
+        },
+    );
+    let registered = registry.register(&tab_id, &canonical_path, handler);
+    match registered {
+        Ok(true) => {}
+        Ok(false) => {
+            documents.remove(&tab_id);
+            return Err(CommandError::Io {
+                message: "unable to register the opened file".to_owned(),
+            });
+        }
+        Err(error) => {
+            documents.remove(&tab_id);
+            return Err(CommandError::from(error));
+        }
     }
+    drop(documents);
     drop(registry);
-
-    state
-        .documents
-        .lock()
-        .map_err(|error| CommandError::Io {
-            message: error.to_string(),
-        })?
-        .insert(
-            tab_id.clone(),
-            OpenDocument {
-                path: canonical_path,
-                line_ending: normalized.line_ending,
-                has_bom: normalized.has_bom,
-            },
-        );
 
     Ok(DocumentResponse {
         tab_id,
@@ -162,6 +244,96 @@ pub async fn open_file(
         line_ending: normalized.line_ending.into(),
         has_bom: normalized.has_bom,
         doc_version: 0,
+    })
+}
+
+#[tauri::command]
+pub async fn reload_file(
+    tab_id: String,
+    state: State<'_, AppState>,
+) -> Result<DocumentResponse, CommandError> {
+    let (path, next_doc_version) = {
+        let documents = state.documents.lock().map_err(|error| CommandError::Io {
+            message: error.to_string(),
+        })?;
+        let document = documents
+            .get(&tab_id)
+            .ok_or_else(|| CommandError::UnknownTab {
+                tab_id: tab_id.clone(),
+            })?;
+        (
+            document.path.clone(),
+            document.doc_version.saturating_add(1),
+        )
+    };
+    let (normalized, hash, html) = tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(&path)?;
+        let normalized =
+            wlmd::markdown_engine::normalize_file_content(&bytes).map_err(std::io::Error::other)?;
+        let html = wlmd::markdown_engine::render_markdown(&normalized.content)
+            .map_err(std::io::Error::other)?
+            .html;
+        Ok::<_, std::io::Error>((normalized, file_manager::hash_bytes(&bytes), html))
+    })
+    .await
+    .map_err(|error| CommandError::Io {
+        message: error.to_string(),
+    })?
+    .map_err(CommandError::from)?;
+
+    let mut documents = state.documents.lock().map_err(|error| CommandError::Io {
+        message: error.to_string(),
+    })?;
+    let document = documents
+        .get_mut(&tab_id)
+        .ok_or_else(|| CommandError::UnknownTab {
+            tab_id: tab_id.clone(),
+        })?;
+    document.line_ending = normalized.line_ending;
+    document.has_bom = normalized.has_bom;
+    document.doc_version = next_doc_version;
+    Ok(DocumentResponse {
+        tab_id,
+        content: normalized.content,
+        html,
+        hash,
+        line_ending: normalized.line_ending.into(),
+        has_bom: normalized.has_bom,
+        doc_version: next_doc_version,
+    })
+}
+
+#[tauri::command]
+pub async fn read_external_file(
+    tab_id: String,
+    state: State<'_, AppState>,
+) -> Result<DiskVersionResponse, CommandError> {
+    let path = {
+        let documents = state.documents.lock().map_err(|error| CommandError::Io {
+            message: error.to_string(),
+        })?;
+        documents
+            .get(&tab_id)
+            .map(|document| document.path.clone())
+            .ok_or(CommandError::UnknownTab { tab_id })?
+    };
+    let (normalized, hash) = tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(path)?;
+        let normalized =
+            wlmd::markdown_engine::normalize_file_content(&bytes).map_err(std::io::Error::other)?;
+        Ok::<_, std::io::Error>((normalized, file_manager::hash_bytes(&bytes)))
+    })
+    .await
+    .map_err(|error| CommandError::Io {
+        message: error.to_string(),
+    })?
+    .map_err(CommandError::from)?;
+
+    Ok(DiskVersionResponse {
+        content: normalized.content,
+        hash,
+        line_ending: normalized.line_ending.into(),
+        has_bom: normalized.has_bom,
     })
 }
 
@@ -221,16 +393,22 @@ pub fn save_file(
         let mut locks = state.file_locks.lock().map_err(|error| CommandError::Io {
             message: error.to_string(),
         })?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
         let path_lock = locks
-            .entry(document.path.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
+            .get(&document.path)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| Arc::new(Mutex::new(())));
+        locks.insert(document.path.clone(), Arc::downgrade(&path_lock));
         (document, path_lock)
     };
     let _guard = path_lock.lock().map_err(|error| CommandError::Io {
         message: error.to_string(),
     })?;
 
+    state
+        .write_tracker
+        .begin(&document.path)
+        .map_err(CommandError::from)?;
     let result = file_manager::save_file_to_path(
         &document.path,
         &content,
@@ -245,14 +423,28 @@ pub fn save_file(
             disk_line_ending,
             disk_has_bom,
         }) => {
+            state
+                .write_tracker
+                .cancel(&document.path)
+                .map_err(CommandError::from)?;
             return Err(CommandError::Conflict {
                 disk_hash,
                 disk_line_ending: disk_line_ending.into(),
                 disk_has_bom,
             });
         }
-        Err(SaveError::Io(error)) => return Err(CommandError::from(error)),
+        Err(SaveError::Io(error)) => {
+            state
+                .write_tracker
+                .cancel(&document.path)
+                .map_err(CommandError::from)?;
+            return Err(CommandError::from(error));
+        }
     };
+    state
+        .write_tracker
+        .complete(&document.path, saved.new_hash.clone())
+        .map_err(CommandError::from)?;
 
     let mut documents = state.documents.lock().map_err(|error| CommandError::Io {
         message: error.to_string(),
@@ -270,28 +462,55 @@ pub fn save_file(
 
 #[tauri::command]
 pub fn close_tab(tab_id: String, state: State<'_, AppState>) -> Result<(), CommandError> {
-    let removed = state
-        .documents
-        .lock()
-        .map_err(|error| CommandError::Io {
-            message: error.to_string(),
-        })?
-        .remove(&tab_id);
-    if let Some(document) = removed {
+    state.close_tab(&tab_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppState, OpenDocument};
+    use crate::document_state::WatchEventHandler;
+    use crate::file_manager::LineEnding;
+    use std::fs;
+    use std::sync::Arc;
+
+    #[test]
+    fn close_tab_is_idempotent_and_drops_its_last_watcher() {
+        let directory =
+            std::env::temp_dir().join(format!("wlmd-close-tab-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("create test directory");
+        let path = directory.join("notes.md");
+        fs::write(&path, "notes").expect("create test file");
+        let path = path.canonicalize().expect("canonicalize test file");
+        let state = AppState::default();
+        let handler: WatchEventHandler = Arc::new(|_, _| {});
+
+        state.documents.lock().expect("lock documents").insert(
+            "tab".to_owned(),
+            OpenDocument {
+                path: path.clone(),
+                line_ending: LineEnding::Lf,
+                has_bom: false,
+                doc_version: 0,
+            },
+        );
         state
             .watch_registry
             .lock()
-            .map_err(|error| CommandError::Io {
-                message: error.to_string(),
-            })?
-            .unregister(&tab_id, &document.path);
-        state
-            .file_locks
-            .lock()
-            .map_err(|error| CommandError::Io {
-                message: error.to_string(),
-            })?
-            .remove(&document.path);
+            .expect("lock registry")
+            .register("tab", &path, handler)
+            .expect("register watcher");
+
+        state.close_tab("tab").expect("close tab");
+        state.close_tab("tab").expect("close tab again");
+
+        assert_eq!(
+            state
+                .watch_registry
+                .lock()
+                .expect("lock registry")
+                .watcher_count(),
+            0
+        );
+        let _ = fs::remove_dir_all(directory);
     }
-    Ok(())
 }

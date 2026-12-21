@@ -46,3 +46,49 @@ fn rejects_conflict_without_modifying_disk() {
     assert_eq!(fs::read(&path).expect("read unchanged file"), original);
     let _ = fs::remove_file(path);
 }
+
+#[test]
+fn detects_line_ending_change_as_conflict() {
+    let path = test_path();
+    let original = b"first\r\nsecond\r\n";
+    let externally_changed = b"first\nsecond\n";
+    fs::write(&path, externally_changed).expect("write externally changed file");
+
+    let result = save_file_to_path(
+        &path,
+        "my edit\n",
+        &hash_bytes(original),
+        LineEnding::Crlf,
+        false,
+    );
+
+    assert!(matches!(result, Err(SaveError::Conflict { .. })));
+    assert_eq!(
+        fs::read(&path).expect("read unchanged file"),
+        externally_changed
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn detects_bom_change_as_conflict() {
+    let path = test_path();
+    let original = b"\xef\xbb\xbfcontent\n";
+    let externally_changed = b"content\n";
+    fs::write(&path, externally_changed).expect("write externally changed file");
+
+    let result = save_file_to_path(
+        &path,
+        "my edit\n",
+        &hash_bytes(original),
+        LineEnding::Lf,
+        true,
+    );
+
+    assert!(matches!(result, Err(SaveError::Conflict { .. })));
+    assert_eq!(
+        fs::read(&path).expect("read unchanged file"),
+        externally_changed
+    );
+    let _ = fs::remove_file(path);
+}

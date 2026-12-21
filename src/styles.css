@@ -124,3 +124,46 @@ button:hover {
   padding: 6px 10px;
   border: 1px solid #d0d7de;
 }
+
+.conflict-dialog {
+  width: min(900px, 90vw);
+  max-height: 85vh;
+  padding: 20px;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+}
+
+.conflict-dialog::backdrop {
+  background: rgb(27 31 36 / 45%);
+}
+
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.conflict-comparison {
+  display: grid;
+  max-height: 55vh;
+  margin-top: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.conflict-comparison[hidden] {
+  display: none;
+}
+
+.conflict-comparison section {
+  min-width: 0;
+}
+
+.conflict-comparison pre {
+  max-height: 45vh;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid #d0d7de;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

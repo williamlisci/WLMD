@@ -12,6 +12,8 @@ pub fn run() {
             commands::open_file,
             commands::render_markdown,
             commands::save_file,
+            commands::reload_file,
+            commands::read_external_file,
             commands::close_tab
         ])
         .run(tauri::generate_context!())
