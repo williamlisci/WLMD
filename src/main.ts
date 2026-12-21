@@ -9,6 +9,9 @@ import {
 } from "./preview/live-preview.ts";
 import { SplitView, type ViewMode } from "./split/split-view.ts";
 import {
+  ScrollSync,
+} from "./scrollsync/scroll-sync.ts";
+import {
   createDocumentState,
   recordDocumentSave,
   type DocumentState,
@@ -58,6 +61,7 @@ const modeButton = document.querySelector<HTMLButtonElement>("#toggle-view");
 let documentState: DocumentState | null = null;
 let editor: MarkdownEditor | null = null;
 let livePreview: LivePreview | null = null;
+let scrollSync: ScrollSync | null = null;
 
 const splitView = new SplitView(root, editorPane, previewPane, (mode) => {
   if (mode !== "preview") {
@@ -86,50 +90,6 @@ function setError(error: unknown): void {
   console.error(error);
 }
 
-function capturePreviewLine(): number {
-  if (!documentState) {
-    return 1;
-  }
-  const previewRect = previewPane.getBoundingClientRect();
-  const blocks = previewPane.querySelectorAll<HTMLElement>("[data-source-line]");
-  for (const block of blocks) {
-    if (block.getBoundingClientRect().bottom >= previewRect.top) {
-      const line = Number(block.dataset.sourceLine);
-      if (Number.isFinite(line)) {
-        return line;
-      }
-    }
-  }
-  return documentState.previewAnchorLine;
-}
-
-function restorePreviewLine(line: number): void {
-  if (!documentState) {
-    return;
-  }
-  const blocks = Array.from(
-    previewPane.querySelectorAll<HTMLElement>("[data-source-line]"),
-  );
-  const exact = blocks.find((block) => Number(block.dataset.sourceLine) === line);
-  const target =
-    exact ??
-    blocks.reduce<HTMLElement | null>((nearest, block) => {
-      if (!nearest) {
-        return block;
-      }
-      const distance = Math.abs(Number(block.dataset.sourceLine) - line);
-      const nearestDistance = Math.abs(
-        Number(nearest.dataset.sourceLine) - line,
-      );
-      return distance < nearestDistance ? block : nearest;
-    }, null);
-  if (target) {
-    const paneTop = previewPane.getBoundingClientRect().top;
-    previewPane.scrollTop += target.getBoundingClientRect().top - paneTop;
-    documentState.previewAnchorLine = Number(target.dataset.sourceLine);
-  }
-}
-
 async function applyPreviewResponse(
   response: RenderResponse,
   isCurrent: () => boolean,
@@ -137,23 +97,23 @@ async function applyPreviewResponse(
   if (!documentState) {
     return;
   }
-  const anchorLine = capturePreviewLine();
   const staging = document.createElement("div");
   await renderPreview(staging, response.html, documentState.tabId);
   if (!isCurrent()) {
     return;
   }
   previewPane.replaceChildren(...Array.from(staging.childNodes));
-  restorePreviewLine(anchorLine);
+  scrollSync?.refresh();
 }
 
 function disposeCurrentDocument(): void {
   livePreview?.dispose();
   livePreview = null;
+  scrollSync?.dispose();
+  scrollSync = null;
   editor?.destroy();
   editor = null;
   if (documentState) {
-    documentState.resizeObserver?.disconnect();
     void invoke("close_tab", { tabId: documentState.tabId }).catch(setError);
   }
   documentState = null;
@@ -199,6 +159,44 @@ async function openFile(): Promise<void> {
       livePreview?.update(content);
       updateStatus();
     });
+    const view = editor.view;
+    scrollSync = new ScrollSync(
+      {
+        scrollElement: view.scrollDOM,
+        getSourcePosition: () => {
+          const block = view.lineBlockAtHeight(view.scrollDOM.scrollTop);
+          const line = view.state.doc.lineAt(block.from);
+          const height = block.bottom - block.top;
+          const progress =
+            height > 0
+              ? Math.max(
+                  0,
+                  Math.min(1, (view.scrollDOM.scrollTop - block.top) / height),
+                )
+              : 0;
+          return Math.min(
+            view.state.doc.lines,
+            line.number + progress,
+          );
+        },
+        scrollToSourcePosition: (sourcePosition) => {
+          const lineNumber = Math.max(
+            1,
+            Math.min(view.state.doc.lines, Math.floor(sourcePosition)),
+          );
+          const line = view.state.doc.line(lineNumber);
+          const block = view.lineBlockAt(line.from);
+          const progress =
+            lineNumber < view.state.doc.lines
+              ? Math.max(0, Math.min(1, sourcePosition - lineNumber))
+              : 0;
+          view.scrollDOM.scrollTop =
+            block.top + progress * (block.bottom - block.top);
+        },
+      },
+      previewPane,
+      documentState,
+    );
     updateStatus();
   } catch (error) {
     setError(error);

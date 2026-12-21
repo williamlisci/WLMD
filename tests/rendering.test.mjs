@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  createMermaidContainer,
   renderKatexToString,
   renderMermaidDiagram,
   toMdassetUrl,
@@ -69,4 +70,38 @@ test("Mermaid renders a strict flowchart to the golden SVG geometry", async () =
   );
   assert.ok(svg.includes('<text x="0" y="4.62" text-anchor="middle">B</text>'));
   assert.ok(svg.endsWith("</svg>"));
+});
+
+test("Mermaid containers retain source-line anchors after replacing the code block", () => {
+  const attributes = new Map([
+    ["data-source-line", "12"],
+    ["data-source-end", "37"],
+  ]);
+  const container = {
+    setAttribute(name, value) {
+      this.attributes.set(name, value);
+    },
+    getAttribute(name) {
+      return this.attributes.get(name) ?? null;
+    },
+    attributes: new Map(),
+  };
+  const block = {
+    ownerDocument: {
+      createElement(tagName) {
+        assert.equal(tagName, "div");
+        return container;
+      },
+    },
+    getAttribute(name) {
+      return attributes.get(name) ?? null;
+    },
+  };
+
+  const rendered = createMermaidContainer(block, "<svg></svg>");
+
+  assert.equal(rendered.className, "mermaid-diagram");
+  assert.equal(rendered.getAttribute("data-source-line"), "12");
+  assert.equal(rendered.getAttribute("data-source-end"), "37");
+  assert.equal(rendered.innerHTML, "<svg></svg>");
 });

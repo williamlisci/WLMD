@@ -58,6 +58,22 @@ export async function renderMermaidDiagram(
   return result.svg;
 }
 
+export function createMermaidContainer(
+  block: HTMLElement,
+  svg: string,
+): HTMLDivElement {
+  const container = block.ownerDocument.createElement("div");
+  container.className = "mermaid-diagram";
+  for (const attribute of ["data-source-line", "data-source-end"]) {
+    const value = block.getAttribute(attribute);
+    if (value !== null) {
+      container.setAttribute(attribute, value);
+    }
+  }
+  container.innerHTML = svg;
+  return container;
+}
+
 export function renderMath(root: ParentNode): void {
   for (const element of root.querySelectorAll<HTMLElement>(
     "span.math-inline, div.math-display",
@@ -76,9 +92,26 @@ export async function renderMermaid(root: ParentNode): Promise<void> {
       block.textContent ?? "",
       `wlmd-mermaid-${nextMermaidId++}`,
     );
-    block.insertAdjacentHTML("beforebegin", svg);
-    block.remove();
+    block.replaceWith(createMermaidContainer(block, svg));
   }
+}
+
+function waitForImage(image: HTMLImageElement): Promise<void> {
+  if (image.complete) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      image.removeEventListener("load", finish);
+      image.removeEventListener("error", finish);
+      resolve();
+    };
+    image.addEventListener("load", finish, { once: true });
+    image.addEventListener("error", finish, { once: true });
+    if (image.complete) {
+      finish();
+    }
+  });
 }
 
 export async function renderPreview(
@@ -95,4 +128,9 @@ export async function renderPreview(
   }
   renderMath(container);
   await renderMermaid(container);
+  await Promise.all(
+    Array.from(container.querySelectorAll<HTMLImageElement>("img[src]")).map(
+      waitForImage,
+    ),
+  );
 }

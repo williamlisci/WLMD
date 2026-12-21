@@ -1,3 +1,5 @@
+import type { ScrollAnchor } from "../scrollsync/scroll-sync.ts";
+
 export type LineEnding = "Lf" | "Crlf" | "Cr";
 
 export interface DocumentState {
@@ -13,6 +15,7 @@ export interface DocumentState {
   renderController: AbortController | null;
   cachedHtml: string;
   previewAnchorLine: number;
+  anchorTable: ScrollAnchor[];
   resizeObserver: ResizeObserver | null;
 }
 
@@ -38,6 +41,7 @@ export function createDocumentState(document: {
     renderController: null,
     cachedHtml: document.html ?? "",
     previewAnchorLine: 1,
+    anchorTable: [],
     resizeObserver: null,
   };
 }
