@@ -1,8 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getName, getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { createMarkdownEditor, type MarkdownEditor } from "./editor/editor.ts";
+import {
+  getSearchHighlights,
+  updateSearchHighlights,
+} from "./editor/search-highlight.ts";
 import { renderPreview } from "./preview/render.ts";
+import {
+  highlightPreviewSelection,
+  type SourceLineSelection,
+} from "./preview/selection-highlight.ts";
 import {
   invokeWithAbort,
   LivePreview,
@@ -17,8 +26,8 @@ import {
   updateDocumentContent,
 } from "./tabs/document-state.ts";
 import { TabManager, type ManagedTab } from "./tabs/tab-manager.ts";
+import { AutoSaveTimer } from "./tabs/auto-save.ts";
 import {
-  findSearchMatches,
   type SearchMatch,
   type SearchOptions,
 } from "./search/search.ts";
@@ -74,11 +83,14 @@ interface DocumentRuntime {
   readonly selectButton: HTMLButtonElement;
   readonly closeButton: HTMLButtonElement;
   editor: MarkdownEditor | null;
+  selectedLines: SourceLineSelection | null;
   livePreview: LivePreview | null;
   scrollSync: ScrollSync | null;
   splitView: SplitView;
   applyingExternalReload: boolean;
   reloadGeneration: number;
+  autoSave: AutoSaveTimer;
+  saving: boolean;
 }
 
 function requiredElement<T extends HTMLElement>(selector: string): T {
@@ -94,9 +106,9 @@ const workspace = requiredElement<HTMLElement>("#workspace");
 const tabStrip = requiredElement<HTMLElement>("#tab-strip");
 const status = requiredElement<HTMLElement>("#document-status");
 const openButton = document.querySelector<HTMLButtonElement>("#open-file");
-const saveButton = document.querySelector<HTMLButtonElement>("#save-file");
 const modeButton = document.querySelector<HTMLButtonElement>("#toggle-view");
 const searchButton = requiredElement<HTMLButtonElement>("#toggle-search");
+const aboutButton = requiredElement<HTMLButtonElement>("#about-app");
 const searchPanel = requiredElement<HTMLElement>("#search-panel");
 const searchQuery = requiredElement<HTMLInputElement>("#search-query");
 const replaceQuery = requiredElement<HTMLInputElement>("#replace-query");
@@ -151,14 +163,17 @@ function refreshSearchMatches(): SearchMatch[] {
     searchStatus.textContent = "";
     return searchMatches;
   }
-  searchMatches = findSearchMatches(
-    runtime.editor.view.state.doc.toString(),
+  updateSearchHighlights(
+    runtime.editor.view,
     searchQuery.value,
     currentSearchOptions(),
   );
-  searchStatus.textContent = searchMatches.length > 0
+  searchMatches = [...getSearchHighlights(runtime.editor.view)];
+  searchStatus.textContent = searchQuery.value.length === 0
+    ? ""
+    : searchMatches.length > 0
     ? `${searchMatches.length} match${searchMatches.length === 1 ? "" : "es"}`
-    : "No matches";
+    : "No matches found";
   return searchMatches;
 }
 
@@ -225,6 +240,15 @@ function openSearchPanel(): void {
 function closeSearchPanel(): void {
   searchPanel.hidden = true;
   const runtime = activeRuntime();
+  if (runtime?.editor) {
+    updateSearchHighlights(
+      runtime.editor.view,
+      "",
+      currentSearchOptions(),
+    );
+    searchMatches = [];
+    searchStatus.textContent = "";
+  }
   runtime?.editor?.view.focus();
 }
 
@@ -309,6 +333,9 @@ function setActiveTab(tabId: string): void {
     }
   }
   updateStatus();
+  if (!searchPanel.hidden) {
+    refreshSearchMatches();
+  }
 }
 
 function disposeRuntime(runtime: DocumentRuntime): void {
@@ -367,11 +394,14 @@ function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
     selectButton,
     closeButton,
     editor: null,
+    selectedLines: null,
     livePreview: null,
     scrollSync: null,
     splitView,
     applyingExternalReload: false,
     reloadGeneration: 0,
+    autoSave: new AutoSaveTimer(),
+    saving: false,
   };
   runtimes.set(tab.state.tabId, runtime);
 
@@ -385,6 +415,7 @@ function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
       tab.state.docVersion === initialDocVersion,
   ).then((applied) => {
     if (applied) {
+      highlightPreviewSelection(previewPane, runtime.selectedLines);
       runtime.scrollSync?.refresh();
     }
   }).catch(setError);
@@ -410,6 +441,7 @@ function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
         isCurrent,
       );
       if (applied) {
+        highlightPreviewSelection(previewPane, runtime.selectedLines);
         runtime.scrollSync?.refresh();
       }
     },
@@ -419,10 +451,27 @@ function createRuntime(tab: ManagedTab, html: string): DocumentRuntime {
     if (!runtime.applyingExternalReload) {
       updateDocumentContent(tab.state, content);
       runtime.livePreview?.update(content);
+      if (tab.state.dirty) {
+        runtime.autoSave.schedule(() => saveFile(tab.state.tabId));
+      }
     }
     if (tabs.activeTab?.state.tabId === tab.state.tabId) {
       updateStatus();
+      if (!searchPanel.hidden) {
+        queueMicrotask(() => {
+          if (
+            runtimes.get(tab.state.tabId) === runtime &&
+            tabs.activeTab?.state.tabId === tab.state.tabId &&
+            !searchPanel.hidden
+          ) {
+            refreshSearchMatches();
+          }
+        });
+      }
     }
+  }, (selection) => {
+    runtime.selectedLines = selection;
+    highlightPreviewSelection(previewPane, selection);
   });
   const view = runtime.editor.view;
   runtime.scrollSync = new ScrollSync(
@@ -505,6 +554,9 @@ async function closeTab(tabId: string): Promise<void> {
   if (tab.state.dirty && !window.confirm("Discard unsaved changes?")) {
     return;
   }
+  const runtime = runtimes.get(tabId);
+  runtime?.autoSave.cancel();
+  runtimes.delete(tabId);
   tabs.close(tabId);
   const active = tabs.activeTab;
   if (active) {
@@ -675,7 +727,17 @@ async function saveFile(tabId = tabs.activeTab?.state.tabId): Promise<void> {
     return;
   }
   const state = tab.state;
+  if (!state.dirty) {
+    return;
+  }
+  const runtime = runtimes.get(tabId);
+  if (!runtime || runtime.saving) {
+    return;
+  }
+  runtime.autoSave.cancel();
+  runtime.saving = true;
   const savedDocVersion = state.docVersion;
+  let saveConflict = false;
   try {
     const saved = await invoke<SaveDocumentResponse>("save_file", {
       tabId,
@@ -687,23 +749,51 @@ async function saveFile(tabId = tabs.activeTab?.state.tabId): Promise<void> {
       updateStatus();
     }
   } catch (error) {
-    const conflict = error as Partial<CommandConflict>;
-    if (conflict.kind === "conflict") {
+    const caughtConflict = error as Partial<CommandConflict>;
+    if (caughtConflict.kind === "conflict") {
+      saveConflict = true;
       await handleExternalFileChange({
         tab_id: tabId,
         exists: true,
-        disk_hash: conflict.disk_hash ?? null,
+        disk_hash: caughtConflict.disk_hash ?? null,
       });
       return;
     }
     setError(error);
+  } finally {
+    runtime.saving = false;
+    if (state.dirty && !saveConflict) {
+      runtime.autoSave.schedule(() => saveFile(tabId));
+    }
   }
 }
 
+async function showAbout(): Promise<void> {
+  const [name, version] = await Promise.all([getName(), getVersion()]);
+  const dialog = document.createElement("dialog");
+  dialog.className = "about-dialog";
+
+  const title = document.createElement("h2");
+  title.textContent = name;
+
+  const versionText = document.createElement("p");
+  versionText.textContent = `Version ${version}`;
+
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.textContent = "Close";
+  closeButton.addEventListener("click", () => dialog.close());
+
+  dialog.append(title, versionText, closeButton);
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 openButton?.addEventListener("click", () => void openFile());
-saveButton?.addEventListener("click", () => void saveFile());
 modeButton?.addEventListener("click", () => activeRuntime()?.splitView.cycleMode());
 searchButton.addEventListener("click", () => openSearchPanel());
+aboutButton.addEventListener("click", () => void showAbout().catch(setError));
 searchCloseButton.addEventListener("click", () => closeSearchPanel());
 searchNextButton.addEventListener("click", () => findNext());
 searchPrevButton.addEventListener("click", () => findPrevious());
@@ -753,6 +843,8 @@ void listen<{ paths: string[] }>("tauri://drag-drop", ({ payload }) => {
 }).catch(setError);
 window.addEventListener("beforeunload", () => {
   for (const tab of [...tabs.tabs]) {
+    runtimes.get(tab.state.tabId)?.autoSave.cancel();
+    runtimes.delete(tab.state.tabId);
     tabs.close(tab.state.tabId);
   }
   unlistenExternalFileChange?.();

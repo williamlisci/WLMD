@@ -183,6 +183,16 @@ button:hover {
   font-family: Consolas, "Cascadia Code", monospace;
 }
 
+.cm-search-match {
+  border-radius: 2px;
+  background-color: #fff2a8;
+}
+
+.cm-search-match-active {
+  background-color: #ffd666;
+  outline: 1px solid #d4a72c;
+}
+
 .preview-pane {
   padding: 20px 28px;
   background: #ffffff;
@@ -190,6 +200,10 @@ button:hover {
 
 .preview-pane > :first-child {
   margin-top: 0;
+}
+
+.preview-pane .source-selection-highlight {
+  background-color: #fff2a8;
 }
 
 .preview-pane img {
@@ -237,6 +251,30 @@ button:hover {
 .app-error-dialog p {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.about-dialog {
+  width: min(360px, 90vw);
+  padding: 20px;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  color: #24292f;
+  text-align: center;
+}
+
+.about-dialog h2 {
+  margin-top: 0;
+  margin-bottom: 8px;
+}
+
+.about-dialog p {
+  margin-top: 0;
+  margin-bottom: 16px;
+  color: #57606a;
+}
+
+.about-dialog::backdrop {
+  background: rgb(27 31 36 / 45%);
 }
 
 .conflict-dialog::backdrop {
